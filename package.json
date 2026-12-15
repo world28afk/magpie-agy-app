@@ -1,0 +1,39 @@
+{
+  "name": "@local/opencode-agy-app-auth",
+  "version": "0.1.0",
+  "description": "Magpie/OpenCode model provider that answers through the Antigravity App's own language server (resources/bin/language_server.exe) started with the App's own flags, so upstream traffic is the App's traffic",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "server.mjs",
+    "ls.mjs",
+    "connect.mjs",
+    "models.mjs",
+    "tools",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "antigravity",
+    "agy",
+    "language-server"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "smoke": "node tools/smoke.mjs"
+  },
+  "engines": {
+    "magpie": ">=0.1.4246"
+  },
+  "magpie": {
+    "maxConcurrency": 8,
+    "icon": "antigravity-color"
+  }
+}

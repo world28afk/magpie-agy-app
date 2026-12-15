@@ -1,0 +1,346 @@
+# agy-app
+
+把 **Antigravity App 自己的 language server** 接成 Magpie / OpenCode 的模型 provider。
+
+请求不是这个插件发给 Google 的，而是由 `resources/bin/language_server.exe`——也就是 App 自己
+运行的那个二进制——用 App 自己的 flag、自己的 OAuth 凭据、自己的 UA 发出的。插件只负责
+「把对话翻成它的 Connect RPC」和「把回答翻回 OpenAI / Anthropic 的流」。
+
+```
+客户端 ──► magpie 网关(127.0.0.1:3425) ──► 本插件本地网关(ephemeral)
+                                              │  Connect RPC + x-antigravity-csrf-token
+                                              ▼
+                                   resources/bin/language_server.exe   ← App 自己的二进制
+                                              │
+                                              ▼
+                              daily-cloudcode-pa.googleapis.com      ← App 自己的端点
+```
+
+* provider id：`agy-app`
+* 模型名：`agy-app/<model>`，例如 `agy-app/gemini-4-hydrogen`、`agy-app/claude-opus-5-5`
+* 依赖：本机装有 Antigravity App（≥ 2.40 验证过）、并在 App 里用 Google 登录过
+* 不需要：`agy` CLI、ACP、终端自动化
+
+---
+
+## 一、使用方式
+
+### 1. 安装
+
+```powershell
+# 从本地目录装（开发中）
+magpie plugin add D:\Tools\magpie\plugins-src\agy-app
+
+# 或从 GitHub 装
+magpie plugin add github:world28afk/magpie-agy-app
+```
+
+装好后 `magpie plugin list` 应显示：
+
+```
+agy-app (Antigravity App (local), 22 models)  not signed in
+```
+
+### 2. 登录
+
+```powershell
+magpie plugin login agy-app
+# 选「Use this computer's Antigravity sign-in」——没有任何要输入的东西
+```
+
+这一步不产生新的 Google 授权：它只是确认 App 的登录可用（`GetAuthStatus` → `hasValidAuth`），
+并把系统凭据管理器里 `gemini:antigravity` 的 `id_token_email` 读出来当账号名。
+**插件不保存、不转发、不刷新 Google 令牌**，令牌始终由 language server 自己读写。
+
+App 没登录时 authorize 会失败并提示先去 App 里用 Google 登录。
+
+也可以直接敲：
+
+```powershell
+"y`n1`n" | magpie plugin login agy-app --no-open
+```
+
+### 3. 用模型
+
+Magpie 的 Providers 页里选中 `agy-app/<model>`，或写进路由组；OpenCode 里模型串是：
+
+```
+magpie/agy-app/gemini-4-hydrogen
+magpie/agy-app/claude-opus-5-5
+```
+
+思考等级**不是单独的模型**，而是同一个模型的 variants（跟 App 的模型选择器一致）：
+
+```
+agy-app/gemini-4-hydrogen      variants: low / medium / high / xhigh
+agy-app/claude-opus-5-5        variants: low / medium / high
+```
+
+等级的来源按优先级：
+
+| 来源 | 说明 |
+| --- | --- |
+| `x-magpie-effort` 请求头 | Magpie 路由/会话里的 effort |
+| `reasoning_effort` | OpenAI 风格 |
+| `thinking.budget_tokens` | Anthropic 风格，<2k low、<8k medium、<24k high，再多 xhigh |
+| id 后缀 | `agy-app/gemini-4-hydrogen-xhigh` 这类旧写法仍然可用 |
+
+都没说时用 `high`（Antigravity 自己的默认）；模型没有这一档时取最接近的。
+
+### 4. 直接用本地网关
+
+插件同时是一个独立 HTTP 服务（OpenAI + Anthropic 双面），不属于 Magpie 的客户端也能用：
+
+```powershell
+# 端口：AGY_APP_PORT，默认 0（随机），启动日志里有
+curl http://127.0.0.1:<port>/v1/models
+curl http://127.0.0.1:<port>/v1/chat/completions -H "Content-Type: application/json" `
+  -d '{"model":"gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+curl http://127.0.0.1:<port>/v1/messages -H "Content-Type: application/json" `
+  -d '{"model":"gemini-4-hydrogen","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
+```
+
+| 路由 | 说明 |
+| --- | --- |
+| `GET /` `GET /health` | 状态：LS 是否在跑、端口、ideVersion、模型数 |
+| `GET /v1/models` | 合并后的模型表（含 variants） |
+| `POST /v1/chat/completions` | OpenAI 兼容，支持 `stream`、`tools`、`reasoning_effort` |
+| `POST /v1/messages` | Anthropic 兼容，支持 `stream`、`tools`、`system`、图片 |
+| `POST /v1/messages/count_tokens` | 估算（LS 无 tokenizer 端点） |
+
+### 5. 额度
+
+Providers 页直接读 App 用量面板所用的那个 RPC：
+
+```
+plan  = "Google AI Pro"                              ← 标题只显示套餐名
+until = "2026-12-21T03:12:34Z"                       ← 额度页的有效期字段
+windows:
+  Gemini         · 5 hours  / 7 days                  ← 一个池一行，两个窗口都在行内
+  Claude & GPT   · 5 hours  / 7 days
+```
+
+* 池级窗口带 `pool`、不带 `family`，magpie 就把它们画在模型行之上、替掉模型行
+  （它内置 Antigravity provider 的做法）；模型行仍然发（带 `pool`+`family`），供路由对齐。
+* `plan` 只放套餐名；日期走 `until`，只出现在额度页。
+* `until` 取所有 7 天窗口里最晚的 `resetTime` —— App 不暴露订阅到期日。
+* `usageCmdOnly: true`：magpie 自己每 10 分钟那次自动读，LS 没在跑时直接 `{ notRead: true }`，
+  不会为读额度去拉进程；手点 Refresh / `magpie quota refresh agy-app` 才会启动。
+
+```powershell
+magpie quota agy-app --json
+magpie quota refresh agy-app --json
+```
+
+### 6. 环境变量
+
+| 变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `AGY_APP_LS_PATH` | App 安装目录 | 指定 `language_server` 可执行文件 |
+| `AGY_APP_IDE_VERSION` | 读 asar | 覆盖 `--override_ide_version` |
+| `AGY_APP_DATA_DIR` | `antigravity` | `--app_data_dir`（**必须是相对名**） |
+| `AGY_APP_PORT` | `0`（随机） | 本地网关端口 |
+| `AGY_APP_GEMINI_DIR` | `~/.gemini` | 传 `--gemini_dir` |
+| `AGY_APP_STATE_DIR` | `~/.cache/magpie-agy-app` | 单实例锁文件目录 |
+
+### 7. 自检
+
+```powershell
+node tools\smoke.mjs    # 起 LS → 列模型 → OpenAI 流 → Anthropic 流 → 一次性(带 usage) → 工具 → 额度
+node tools\effort.mjs   # 14 项断言：等级映射、默认 high、旧 id 后缀、无等级模型
+node tools\quota.mjs    # 带上 magpie 之前，先看窗口摊出来是什么样
+```
+
+`smoke.mjs` 全绿时输出 `SMOKE OK`。
+
+---
+
+## 二、原理
+
+### 1. 身份：直接跑 App 的二进制，用 App 的 flag
+
+`resources/app.asar` 解出来的 `dist/lsDefaults.js` + `dist/languageServer.js` 给出 App 启动
+language server 的完整命令行，插件逐字照搬：
+
+```
+--standalone
+--override_ide_name        antigravity
+--subclient_type           hub
+--override_ide_version     2.40.0          ← 运行时从 app.asar 的 package.json 读
+--override_user_agent_name antigravity
+--https_server_port        <free>
+--http_server_port         <free>
+--csrf_token               <32 hex>        ← 同时经 ANTIGRAVITY_SERVER_CSRF_TOKEN 交付
+--app_data_dir             antigravity     ← 相对名，落在 ~/.gemini/antigravity
+--api_server_url           https://generativelanguage.googleapis.com
+--cloud_code_endpoint      https://daily-cloudcode-pa.googleapis.com
+--enable_sidecars
+```
+
+由此上游看到的每一项都是 App 自己的：User-Agent、ide_name/subclient_type、版本、
+installation UUID（`~/.gemini/antigravity/installation_id`，与 App 同一个）、project id、
+OAuth 令牌与其续期、429/503 的重试退避。插件不碰这些。
+
+> 坑：`--app_data_dir` 传绝对路径会直接
+> `main.go:374 Language server failed - must not be absolute` 退出。
+
+### 2. 协议：Connect RPC，不是 REST
+
+方法都在 `exa.language_server_pb.LanguageServerService/*` 下，两种形态：
+
+| 调用 | Content-Type | 用途 |
+| --- | --- | --- |
+| `POST .../StreamModelResponse` | `application/connect+json` | 流式生成（5 字节 envelope） |
+| `POST .../GetModelResponse` | `application/json` | 一次性生成，**只有它返回 usage** |
+| `POST .../GetAvailableModels` | json | 账号的模型表（含 thinkingLevel、quotaInfo） |
+| `POST .../RetrieveUserQuotaSummary` | json | 额度池与窗口（App 用量面板同款） |
+| `POST .../GetUserStatus` | json | `userTier`（套餐）、email |
+| `POST .../GetAuthStatus` | json | 登录是否有效 |
+
+每个请求都必须带 `Connect-Protocol-Version: 1` 和 CSRF 头 `x-antigravity-csrf-token`
+（二进制里 `interceptor.extractCSRFToken` 也接受 `x-codeium-csrf-token`）。
+
+### 3. 请求字段（靠 protojson 的报错 oracle 逐个确认）
+
+```
+model            MODEL_PLACEHOLDER_*          prompt          单轮，与 messages/media 互斥
+messages[]       {role: GET_MODEL_RESPONSE_MESSAGE_ROLE_USER|_MODEL, text}
+media[]          {mimeType, inlineData}       systemPrompt    conversationId
+thinkingLevel    1=low 2=medium 3=high 100=xhigh
+tools            → 明确拒绝："tools and tool_choice are not supported by StreamModelResponse"
+```
+
+响应：流式推 `{deltaText}` / `{deltaThinking}` / `{stopReason}`；一次性返回
+`{response, thinkingSignature, stopReason, usage, servedModel}`。
+
+### 4. 缓存
+
+Google 的隐式缓存按**前缀**命中，所以插件保证前缀逐字节稳定：
+
+* 每轮把整段对话按原样带上，只追加；不重排、不改写、不折叠、不压缩；
+* `conversationId = sha256(system + 首条 user)`，同一段对话永远同一个值，换进程也不变
+  （客户端给了 `x-conversation-id` / `x-magpie-session` 时优先用它）；
+* 工具结果按 `TOOL RESULT (<id>)` 原位回填。
+
+这个接口不回传 `cached_tokens`，所以命中没有计数器可读，只能看首字延迟；`cache_read_input_tokens`
+恒为 0 是**上游不报**，不是没命中。
+
+### 5. 工具调用（提示层模拟）
+
+LS 拒绝 `tools`，所以工具在提示层模拟：系统提示里给出工具清单和
+```` ```tool_call {"name":…,"arguments":{…}} ``` ```` 的格式，插件把模型输出的块转成
+OpenAI 的 `tool_calls` 或 Anthropic 的 `tool_use`。上游看到的仍是普通对话请求。
+
+### 6. 进程模型
+
+整机只跑一个 language server（App 自己另有一个），由
+`~/.cache/magpie-agy-app/language-server.json` 公告 `{pid, port, csrf, ideVersion}`：
+
+* Magpie 每次改动都会重启插件宿主；新宿主读锁文件并用该 token 打一次 `GetAuthStatus`
+  证明存活，然后**附着**上去，不再起第二个进程；
+* 端口被外部杀掉时，下一次请求检测到不应答，清锁重启；
+* `stop()` 只关自己起的那个，附着来的一概不动。
+
+### 7. 模型合并与重名
+
+服务端按等级给不同 id，插件按 `-low|-medium|-high|-xhigh|-max` 合并成一个模型 + variants。
+等级→占位符的映射来自 `GetAvailableModels`：
+
+```
+low → MODEL_PLACEHOLDER_M527 (1)   medium → …_M526 (2)
+high → …_M525 (3)                  xhigh → …_M528 (100)
+```
+
+只有单个 id 的模型（`gemini-3-flash` 这类）把等级作为 `thinkingLevel` 字段发，不换 id。
+
+服务端还会给不同 id 同一个显示名（`gemini-4-hydrogen` 与 `gemini-4-hydrogen-tiered` 都叫
+"Gemini 4 Hydrogen"；几个旧 id 也都叫 "Gemini 3.5 Flash Lite"）。合并后按「组内 id 公共前缀」
+切开，剩余段做括注：
+
+```
+Gemini 4 Hydrogen                       gemini-4-hydrogen
+Gemini 4 Hydrogen (Tiered)              gemini-4-hydrogen-tiered
+Gemini 3.5 Flash Lite (2.5 Flash)       gemini-2.5-flash
+```
+
+### 8. 图标
+
+magpie 的 icon 字段只收 `https://` 或 `data:image`，写 `"antigravity-color"` 这种名字会被
+`iconOf()` 丢弃。所以 `auth.icon` 给的是 `assets/antigravity.svg` 的 data URI。
+
+---
+
+## 三、逆向依据（可复现）
+
+```powershell
+# 1) 解 asar：8 字节头 + 头 JSON 长度（offset 12）+ 文件体
+#    resources/app.asar → dist/lsDefaults.js / dist/languageServer.js / dist/paths.js / dist/authBootstrap.js
+
+# 2) 服务端 RPC 方法名：从 language_server.exe 里扫
+#    exa.language_server_pb.LanguageServerService/<Method>
+
+# 3) protobuf 描述符：LS 自己 serve 的 /main.js（14 MB UI bundle）里
+#    Bd("<base64>") 内嵌 FileDescriptorProto（含 522 个 message 的 cortex.proto）
+
+# 4) CSRF 头名：二进制字符串 x-antigravity-csrf-token / x-codeium-csrf-token
+
+# 5) 请求字段：发非法 JSON，读路 server 的 unmarshal 报错（protojson 会点名未知/类型错的字段）
+```
+
+抓到的关键事实：
+
+```
+language_server.exe  219 MB  Go  ELF/PE  CL 1042482837  2026-12-12
+--help               没有 tools 相关开关；app_data_dir 必须相对
+GetAvailableModels   35 个 id（含 thinkingLevel / quotaInfo / maxOutputTokens）
+StreamModelResponse  拒绝 tools；media 只能配 prompt
+GetModelResponse     usage: inputTokens/outputTokens/thinkingOutputTokens/responseOutputTokens
+RetrieveUserQuotaSummary   groups[].buckets[]{window: 5h|weekly, remainingFraction, resetTime}
+GetUserStatus        userStatus.userTier{id:"g1-pro-tier",name:"Google AI Pro"} + email
+```
+
+---
+
+## 四、参考项目
+
+| 项目 | 借了什么 | 没借什么 |
+| --- | --- | --- |
+| [magpie-community/plugins › agy-cli](https://github.com/magpie-community/plugins/tree/main/packages/agy-cli) | Magpie provider 骨架（auth/provider/usage 钩子的形状）、额度窗口的字段语义、账号命名走 `metadata.email`、`usageCmdOnly` 的语义、Windows 上读凭据管理器的做法、429/503 的处理思路 | ACP 通道（`agy acp`，`clientInfo` 是第三方标识）、进程池、工具 MCP 桥接 |
+| [magpie-community/plugins › agy-tui](https://github.com/magpie-community/plugins/tree/main/packages/agy-tui) | 「单实例 + 附着」的进程思路、`--conversation` 式会话作用域的启发、账号 home 隔离的教训 | 终端驱动（ConPTY 丢字符、并发 4、错误不可观测） |
+| [magpie](https://github.com/yetone/magpie) | 插件契约本身：`auth.usage` 的完整字段（`plan` / `until` / `windows[].pool|family|span|aside` …）、`iconOf()` 只收 https/data URI、`pool` 窗口替掉模型行的规则 | 内置 Antigravity provider 的 Go 实现 |
+| [magpie-community/plugins › registry.json](https://github.com/magpie-community/plugins/blob/main/registry.json) | 插件在市场里的元数据格式 | — |
+| Antigravity App 2.40.0（本机安装） | 全部协议细节：asar、language server flag、Connect RPC、CSRF、请求/响应字段、额度与套餐 RPC | — |
+
+---
+
+## 五、目录结构
+
+```
+agy-app/
+├─ index.mjs        Magpie provider：auth（含 usage 钩子、icon）、provider.models、config
+├─ server.mjs       双面网关：OpenAI /v1/chat/completions + Anthropic /v1/messages，工具模拟
+├─ connect.mjs      Connect 客户端：unary / server-stream / 错误→HTTP 状态
+├─ ls.mjs           language server 生命周期：App 的 flag、asar 取版本、单实例锁、健康检查与重启
+├─ models.mjs       模型表拉取、等级合并、等级→占位符、重名消歧、effortOf
+├─ signin.mjs       只读系统凭据拿 id_token_email（Win CredReadW / macOS security / Linux token 文件）
+├─ assets/antigravity.svg
+└─ tools/
+   ├─ smoke.mjs     端到端自检
+   ├─ effort.mjs    等级路由断言
+   └─ quota.mjs     额度窗口预览
+```
+
+---
+
+## 六、限制
+
+* 只有 App 已安装且已登录时可用，没有回退到别的通道。
+* `media` 不能与 `messages` 同发：带图的一轮降级为单条 `prompt` + `media`（角色写在文本里）。
+* 流式不给 usage；只有一次性调用（`GetModelResponse`）有真实 token 数。
+* `tools` 靠提示层模拟，模型不一定听格式（会直接回散文），这是模拟方案的天花板。
+* App 不暴露订阅到期日，`until` 用的是 7 天额度窗口的 reset。
+* 与 Google 账号相关的一切风险与 App 直连相同：账号看到的请求就是 App 的请求。
+
+## 许可
+
+MIT。协议细节来自本机 Antigravity App 的静态分析与运行时探测，未包含其任何代码或数据。
