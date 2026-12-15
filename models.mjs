@@ -12,8 +12,8 @@
 
 const LEVELS = ["low", "medium", "high", "xhigh", "max"]
 const SUFFIX = /-(low|medium|high|xhigh|max)$/i
-const LEVEL_OF_THINKING = { 1: "low", 2: "medium", 3: "high", 4: "xhigh", 100: "xhigh" }
-const THINKING_OF_LEVEL = { low: 1, medium: 2, high: 3, xhigh: 100, max: 100 }
+const LEVEL_OF_THINKING = { 1: "low", 2: "medium", 3: "high", 5: "xhigh", 100: "xhigh" }
+const THINKING_OF_LEVEL = { low: 1, medium: 2, high: 3, xhigh: 5, max: 5 }
 
 // FALLBACK_MODELS is a capture of GetAvailableModels on Antigravity 2.40.0 with
 // a Google AI Pro account: [id, display name, placeholder, thinkingLevel, context, output].
@@ -80,7 +80,12 @@ export function mergeEfforts(raw) {
     if (levels.length > 1) {
       for (const level of levels) {
         const m = g.levels.get(level)
-        efforts[level] = { model: m.model, thinkingLevel: Number(m.thinkingLevel) || THINKING_OF_LEVEL[level] || 3 }
+        // the advertised level is what the model's own id carries; 100 stands
+        // for xhigh on this server and is refused if actually sent, so the
+        // nearest accepted number goes instead (5, the top one it takes)
+        const advertised = Number(m.thinkingLevel) || 0
+        const thinkingLevel = advertised === 100 || advertised === 0 ? THINKING_OF_LEVEL[level] || 3 : advertised
+        efforts[level] = { model: m.model, thinkingLevel }
       }
     } else if (g.bare) {
       // a single id whose level is a request field
@@ -210,3 +215,4 @@ export function effortOf(body, headers = {}) {
   }
   return ""
 }
+

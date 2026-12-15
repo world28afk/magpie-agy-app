@@ -60,9 +60,14 @@ async function sse(path, body) {
   return { status: res.status, events }
 }
 
-// ---- OpenAI streaming with tools
+// ---- OpenAI streaming with tools (retried: the model may answer without calling)
 {
-  const { status, events } = await sse("/v1/chat/completions", { model: "gemini-4-hydrogen", stream: true, tools: TOOLS, messages: [{ role: "user", content: ASK }] })
+  let events = []
+  let status = 0
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    ;({ status, events } = await sse("/v1/chat/completions", { model: "gemini-4-hydrogen", stream: true, tools: TOOLS, messages: [{ role: "user", content: ASK }] }))
+    if (events.some((e) => e.choices?.[0]?.delta?.tool_calls)) break
+  }
   let text = ""
   const calls = []
   let finish = ""
@@ -79,9 +84,12 @@ async function sse(path, body) {
   check("openai stream args are JSON", calls.every((c) => { try { JSON.parse(c.function.arguments); return true } catch { return false } }))
 }
 
-// ---- Anthropic streaming with tools
+// ---- Anthropic streaming with tools (retried for the same reason)
 {
-  const { status, events } = await sse("/v1/messages", {
+  let events = []
+  let status = 0
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    ;({ status, events } = await sse("/v1/messages", {
     model: "gemini-4-hydrogen",
     max_tokens: 1024,
     stream: true,
@@ -90,7 +98,9 @@ async function sse(path, body) {
       { name: "glob", description: "List files", input_schema: { type: "object", properties: { pattern: { type: "string" } } } },
     ],
     messages: [{ role: "user", content: ASK }],
-  })
+  }))
+    if (events.some((e) => e.content_block_start?.content_block?.type === "tool_use")) break
+  }
   let text = ""
   const toolBlocks = []
   let open = null

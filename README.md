@@ -121,7 +121,31 @@ try3 thinking=282  thinkTok=327
 ```
 
 所以「看不到思考」先确认两件事：是不是问了个不用想的问题；以及模型这次的 `thinkingTokens`
-是否为 0。插件不伪造、不补写思考内容。
+是否为 0。
+
+**带工具的那一轮**另有一段专门的处理：只输出一个工具调用时，服务端几乎不写思考摘要
+（实测 12 次采样里只有 2 次有）。所以工具协议要求模型先写一段 `<reasoning>…</reasoning>`，
+插件把它拆出来当思考流发给客户端，再把 `<tool_call>` 变成真正的工具调用：
+
+```
+<reasoning>先读 a.txt，看它有没有 ZEPHYR</reasoning>
+<tool_call>{"name":"read","arguments":{"path":"a.txt"}}</tool_call>
+```
+
+客户端看到的是「思考：先读 a.txt…」+ 一个 read 调用，而不是空白的思考区。
+服务端自己的 `deltaThinking` 和这段 reasoning 会合并，都在回答之前发出。
+
+### 思考等级的真实取值
+
+`thinkingLevel` 只接受 1/2/3/5（4 会被 `Thinking… InvalidArgument` 拒，**100 会被
+`thinking_level 100 is unsupported` 直接拒**），所以映射是：
+
+```
+low=1  medium=2  high=3  xhigh=5  max=5
+```
+
+模型表里 `-xhigh` 那个 id 自带 `thinkingLevel: 100`，现在会被折算成 5 再发；
+之前直接透传 100 会让选 xhigh 的请求 400。
 
 ### 6. 直接用本地网关
 
@@ -187,6 +211,8 @@ node tools\smoke.mjs    # 起 LS → 列模型 → OpenAI 流 → Anthropic 流 
 node tools\thinking.mjs # 17 项断言：思考在两面 × 流式/非流式 都到达，且顺序正确
 node tools\translate.mjs # 16 项断言：三面转译、工具调用、协议文本不泄漏、历史回放
 node tools\fences.mjs   # 普通 Markdown 代码块不被工具过滤器吃掉
+node tools\filter.mjs   # 16 项字数：reasoning / tool_call / 正文的分流与逐字符流
+node tools\thinking-probe.mjs # 打表：各 thinkingLevel 与工具轮下的思考摘要情况
 node tools\effort.mjs   # 14 项断言：等级映射、默认 high、旧 id 后缀、无等级模型
 node tools\quota.mjs    # 带上 magpie 之前，先看窗口摊出来是什么样
 ```
@@ -316,7 +342,8 @@ LS 没有原生工具（`StreamModelResponse` 明确回 `tools and tool_choice a
 
 * 只在一个请求**声明了工具**时才启用；普通回答里的 `\`\`\`` 代码块原样通过；
 * 尾部若可能是开头（`<tool`、`\`\`\`tool_call` 的前缀）就暂留几字节，确定不是再放行；
-* 命中开头就吞到结尾，解出 `{name, arguments}` 变成 `tool_calls`；
+* `<reasoning>…</reasoning>` 里的内容走**思考流**（`reasoning_content` / `thinking` 块），不进正文；
+* 命中 `<tool_call>` 就吞到结尾，解出 `{name, arguments}` 变成 `tool_calls`；
 * 解不出来（不是合法 JSON）就**原样放回去**，而不是让它消失；
 * 一次请求多工具 → 多个块，逐个转成 tool_calls（OpenAI 带 `index`）。
 

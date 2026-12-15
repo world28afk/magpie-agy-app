@@ -74,21 +74,40 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
     if (!ctx.streamed) {
       const out = await unary(ls.base, ls.csrf, "GetModelResponse", request, { timeoutMs: 900_000, signal: ctx.signal })
       const parsed = parseAssistantText(out?.response ?? "")
+      // the server's own thought summary and the protocol's reasoning block are
+      // both the model's thinking: a tool turn only ever has the second
+      const native = typeof out?.thinking === "string" ? out.thinking : ""
+      const thinking = [native, parsed.reasoning].filter(Boolean).join("\n").trim()
       const usage = usageOf(out?.usage, estimateTokens(JSON.stringify(request)), estimateTokens(parsed.text))
       return {
         text: parsed.text,
         calls: parsed.calls,
-        thinking: typeof out?.thinking === "string" ? out.thinking : "",
+        thinking,
         thinkingSignature: typeof out?.thinkingSignature === "string" ? out.thinkingSignature : "",
-        usage,
+        usage: { ...usage, reasoning: usage.reasoning || (thinking ? estimateTokens(thinking) : 0) },
       }
     }
 
     // streaming: only what the filter lets through reaches the client. The
-    // filter only looks for the protocol when the request offered tools
+    // filter looks for the protocol when the request offered tools, and splits
+    // the model's <reasoning> out into the thinking stream
     const filter = createStreamFilter({ enabled: ir.tools.length > 0 })
     let text = ""
     let thinking = ""
+    // a turn that only calls tools must not leave stray whitespace in the
+    // client's transcript, so whitespace waits until text or the end arrives
+    let pendingSpace = ""
+    const deliver = async (chunk) => {
+      if (!chunk) return
+      if (!chunk.trim()) {
+        pendingSpace += chunk
+        return
+      }
+      const out = pendingSpace + chunk
+      pendingSpace = ""
+      text += out
+      await ctx.onText(out)
+    }
     for await (const msg of stream(ls.base, ls.csrf, "StreamModelResponse", request, { signal: ctx.signal })) {
       if (msg.deltaThinking) {
         thinking += msg.deltaThinking
@@ -96,16 +115,23 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       }
       if (msg.deltaText) {
         const safe = filter.feed(msg.deltaText)
-        if (safe) {
-          text += safe
-          await ctx.onText(safe)
+        if (safe.reasoning) {
+          thinking += safe.reasoning
+          await ctx.onThinking(safe.reasoning)
         }
+        if (safe.text) await deliver(safe.text)
       }
     }
     const tail = filter.end()
-    if (tail) {
-      text += tail
-      await ctx.onText(tail)
+    if (tail.reasoning) {
+      thinking += tail.reasoning
+      await ctx.onThinking(tail.reasoning)
+    }
+    if (tail.text) await deliver(tail.text)
+    if (!filter.calls.length && pendingSpace) {
+      text += pendingSpace
+      await ctx.onText(pendingSpace)
+      pendingSpace = ""
     }
     const usage = { input: estimateTokens(JSON.stringify(request)), output: estimateTokens(text), reasoning: estimateTokens(thinking) }
     return { text, calls: filter.calls, thinking, thinkingSignature: "", usage }

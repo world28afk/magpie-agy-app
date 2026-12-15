@@ -29,13 +29,16 @@ import { createHash, randomUUID } from "node:crypto"
 
 const OPEN = "<tool_call>"
 const CLOSE = "</tool_call>"
+const REASON_OPEN = "<reasoning>"
+const REASON_CLOSE = "</reasoning>"
 const RESULT_OPEN = "<tool_result"
 const FENCE_OPEN = "```tool_call"
 const FENCE_CLOSE = "```"
 
-// TOOL_PROTOCOL is what the model is told about calling tools. It asks for one
-// block per call and says nothing else in that turn, which is what makes a
-// stream filter able to keep the block away from the client.
+// TOOL_PROTOCOL is what the model is told about calling tools. One block per
+// call, and a short reasoning block before it: the language server sends no
+// thought summary for a turn that only emits a call, so this is what a client
+// sees as the model's thinking while it works through a tool loop.
 export function toolProtocol(tools, toolChoice) {
   if (!tools.length) return ""
   const list = tools
@@ -52,12 +55,14 @@ export function toolProtocol(tools, toolChoice) {
   return [
     "",
     "# Tools",
-    "You can call the tools below. To call one, answer with one block per call and nothing else:",
+    "When you use a tool, this turn has two parts and nothing else:",
+    "1. your reasoning for this step, wrapped in <reasoning></reasoning> (one or two sentences: what you are about to do and why)",
+    "2. one <tool_call></tool_call> block per call, each holding JSON:",
     OPEN,
     '{"name":"<tool name>","arguments":{<arguments as JSON>}}',
     CLOSE,
     rule,
-    "Do not write these blocks as Markdown code fences, do not explain the call in the same turn, and never repeat a block from earlier in the conversation.",
+    "Do not put the blocks in Markdown fences, do not explain the call after the blocks, and never repeat a block from earlier in the conversation.",
     "",
     list,
     "",
@@ -290,12 +295,19 @@ function sha(text) {
 
 // ---------------------------------------------------------------- reply in
 
-// parseAssistantText pulls tool calls out of an answer. The declared protocol is
-// the tagged block; a Markdown fence or a bare JSON object is accepted too, since
-// a model occasionally forgets the tag.
+// parseAssistantText pulls tool calls and the reasoning block out of an answer.
+// The declared protocol is the tagged block; a Markdown fence or a bare JSON
+// object is accepted too, since a model occasionally forgets the tag.
 export function parseAssistantText(text) {
   const calls = []
-  let rest = text
+  let rest = String(text || "")
+  let reasoning = ""
+
+  const reasonRe = new RegExp(`${escape(REASON_OPEN)}([\\s\\S]*?)${escape(REASON_CLOSE)}`, "g")
+  rest = rest.replace(reasonRe, (m, inner) => {
+    reasoning += (reasoning ? "\n" : "") + inner.trim()
+    return ""
+  })
 
   const take = (raw) => {
     let parsed = null
@@ -324,7 +336,7 @@ export function parseAssistantText(text) {
   if (!calls.length && /^[[{]/.test(trimmed) && trimmed.length < 32_000) {
     if (take(trimmed)) rest = ""
   }
-  return { text: rest.replace(/\n{3,}/g, "\n\n").trim(), calls }
+  return { text: rest.replace(/\n{3,}/g, "\n\n").trim(), calls, reasoning: reasoning.trim() }
 }
 
 function escape(s) {
@@ -334,25 +346,36 @@ function escape(s) {
 // ---------------------------------------------------------------- stream filter
 
 // createStreamFilter keeps the tool protocol away from the client while the
-// answer streams. It holds back the tail of what it has seen (it could be the
-// start of a block), swallows whole blocks, and hands the rest through as it is.
+// answer streams, and splits what is left into the answer and the model's
+// reasoning for this step.
+//
+//   <reasoning>…</reasoning>      → reasoning (the client shows it as thinking)
+//   <tool_call>{…}</tool_call>    → a tool call
+//   anything else                → answer text
 //
 // Only the declared openers count, and only when the request offered tools: a
 // Markdown code fence in a normal answer must pass through untouched, and a
 // block that turns out not to be valid JSON is put back as text rather than
 // disappearing.
 export function createStreamFilter({ enabled = true } = {}) {
-  const OPENERS = [OPEN, FENCE_OPEN]
-  const keep = enabled ? OPENERS : []
+  const CALL_OPENERS = [OPEN, FENCE_OPEN]
+  const openers = enabled ? [REASON_OPEN, ...CALL_OPENERS] : []
   let buf = ""
-  let inCall = false
+  let mode = "text" // "text" | "reason" | "call"
   let openerUsed = ""
   let closer = CLOSE
   const calls = []
 
-  const longestPrefixAtEnd = () => {
+  const holdTail = (closerText) => {
+    for (let n = Math.min(closerText.length - 1, buf.length); n > 0; n--) {
+      if (buf.endsWith(closerText.slice(0, n))) return n
+    }
+    return 0
+  }
+
+  const tailOfAnyOpener = () => {
     let hold = 0
-    for (const opener of keep) {
+    for (const opener of openers) {
       for (let n = Math.min(opener.length - 1, buf.length); n > hold; n--) {
         if (buf.endsWith(opener.slice(0, n))) {
           hold = n
@@ -382,61 +405,84 @@ export function createStreamFilter({ enabled = true } = {}) {
   }
 
   return {
-    // feed returns the text that is safe to send now
+    // feed returns what is safe to send now
     feed(delta) {
       buf += delta
-      let out = ""
+      const out = { text: "", reasoning: "" }
       for (;;) {
-        if (!inCall) {
-          if (!keep.length) {
-            // nothing to look for: hand everything over and forget it, or the
-            // next feed would send the same bytes again
-            const all = buf
+        if (mode === "text") {
+          if (!openers.length) {
+            out.text += buf
             buf = ""
-            return out + all
+            return out
           }
-          const at = keep.map((o) => ({ o, i: buf.indexOf(o) })).filter((x) => x.i >= 0).sort((a, b) => a.i - b.i)[0]
+          const at = openers.map((o) => ({ o, i: buf.indexOf(o) })).filter((x) => x.i >= 0).sort((a, b) => a.i - b.i)[0]
           if (!at) {
-            const hold = longestPrefixAtEnd()
-            out += buf.slice(0, buf.length - hold)
+            const hold = tailOfAnyOpener()
+            out.text += buf.slice(0, buf.length - hold)
             buf = buf.slice(buf.length - hold)
             return out
           }
-          out += buf.slice(0, at.i)
+          out.text += buf.slice(0, at.i)
           buf = buf.slice(at.i + at.o.length)
-          inCall = true
           openerUsed = at.o
-          closer = at.o === FENCE_OPEN ? FENCE_CLOSE : CLOSE
+          if (at.o === REASON_OPEN) {
+            mode = "reason"
+            closer = REASON_CLOSE
+          } else {
+            mode = "call"
+            closer = at.o === FENCE_OPEN ? FENCE_CLOSE : CLOSE
+          }
           continue
         }
+        if (mode === "reason") {
+          const end = buf.indexOf(closer)
+          if (end >= 0) {
+            out.reasoning += buf.slice(0, end)
+            buf = buf.slice(end + closer.length)
+            mode = "text"
+            continue
+          }
+          const hold = holdTail(closer)
+          out.reasoning += buf.slice(0, buf.length - hold)
+          buf = buf.slice(buf.length - hold)
+          return out
+        }
+        // mode === "call"
         const end = buf.indexOf(closer)
         if (end < 0) {
-          // a runaway block: give up on it and let the text through
           if (buf.length > 16_000) {
-            out += openerUsed + buf
+            out.text += openerUsed + buf
             buf = ""
-            inCall = false
+            mode = "text"
           }
           return out
         }
         const inner = buf.slice(0, end)
         buf = buf.slice(end + closer.length)
-        inCall = false
-        // not a call after all: keep it visible instead of eating it
-        if (!takeCall(inner)) out += openerUsed + inner + closer
+        mode = "text"
+        if (!takeCall(inner)) out.text += openerUsed + inner + closer
       }
     },
     // end flushes the tail; a trailing call with no closing tag is still taken
     end() {
+      const out = { text: "", reasoning: "" }
       const tail = buf
       buf = ""
-      if (!tail) return ""
-      if (inCall) {
-        inCall = false
-        if (takeCall(tail)) return ""
-        return openerUsed + tail
+      if (!tail) return out
+      if (mode === "reason") {
+        out.reasoning += tail
+        mode = "text"
+        return out
       }
-      return tail
+      if (mode === "call") {
+        mode = "text"
+        if (takeCall(tail)) return out
+        out.text += openerUsed + tail
+        return out
+      }
+      out.text = tail
+      return out
     },
     calls,
   }
