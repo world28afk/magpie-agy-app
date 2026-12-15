@@ -262,9 +262,9 @@ Google 的隐式缓存按**前缀**命中，所以插件保证前缀逐字节稳
 客户端 UI 也确实按 `plannerResponse.rawThinking` 渲染，但实测该字段始终为空 —— 换成 M528(xhigh)、
 Claude Opus 5.5 High、加 `thinkingLevel: 5` 都一样。官方客户端因此同样只显示空白思考区，
 看起来是防蒸馏处理。插件只做透传，不补写。
-### 6. Agent 通道：打通了，但还接不了工具轮
+### 6. Agent 通道：能跑，但结构上接不了客户端的工具
 
-App 的 Agent 通道（cascade）已经能完整驱动：
+App 的 Agent 通道（cascade）已经完整驱动过：
 
 ```
 StartCascade { source: "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT" }   → { cascadeId }
@@ -273,26 +273,31 @@ SendUserCascadeMessage {
   items: [{ text: "…" }],
   cascadeConfig: { plannerConfig: { requestedModel: { model: "MODEL_PLACEHOLDER_M525" } } },
 }
-StreamAgentStateUpdates { conversationId }                            → update{mainTrajectoryUpdate{stepsUpdate{steps[]}}}
+StreamAgentStateUpdates { conversationId }   → update{mainTrajectoryUpdate{stepsUpdate{steps[]}}}
 ```
 
-步骤流 `USER_INPUT` → `PLANNER_RESPONSE`，`plannerResponse.toolCalls` 就是 Agent 自己的工具调用。
+步骤流是 `USER_INPUT` → `PLANNER_RESPONSE`；`plannerResponse.toolCalls` 里就是 Agent **自己**的工具调用。
 
-**要把它用于“客户端的工具轮”，还差最关键的一环：客户端工具结果怎么喂回去。** 已排除：
+#### 为什么不能拿它做客户端的工具轮
 
 | 尝试 | 结果 |
 | --- | --- |
-| `items: [{ toolResult }]` / `toolCall` / `functionResponse` / `step` / `content` … | 只有 `text` 被识别，其余字段名全部被静默忽略（用 protojson 的类型报错逐个数过 17 个候选） |
+| 在 `items` 里塞工具结果（`toolResult` / `toolCall` / `functionResponse` / `step` / `content` / `args` / `id` … 共 17 个候选，用 protojson 类型报错逐个验） | **只有 `text` 是有效字段**，其余全被静默忽略 |
 | `SendActionToChatPanel` | `deprecated and unimplemented` |
-| `SendUserCascadeMessage` 带 `items:[{text}]` 再发一次 | 会开新的一轮，不是“接着这一轮” |
-| `HandleCascadeUserInteraction` | 要 `conversationId`；只给 cascadeId 时直接 `fetch failed` |
+| `HandleCascadeUserInteraction { cascadeId, interaction }` | 只对**某个 step 上挂着的输入**生效：`input not registered for step 0`；它是问答/审批回执，不是工具结果 |
+| 整个服务里找 `SubmitToolResult` / `AppendStep` / `ResolveToolCall` 之类 | 没有；只有 `DeleteQueuedUserInputStep`、`RevertToCascadeStep`、`CallMcpAppTool` |
+| `StreamCascadeReactiveUpdates` | `reactive state is deprecated` |
 
-另外，Agent 的工具是**它自己执行的**（actuator / 它自己的 MCP 配置），不是客户端的那一套；
-把 Agent 当成 provider 用，客户端就拿不到 `tool_calls`，也就无法在自己的权限、自己的文件系统上执行。
+结构上的原因：Agent 的工具由它自己执行（actuator、它自己的 MCP 配置），协议里**没有**「把工具结果写回某一步」
+的入口。也就是说 Agent 是“自己干活的助手”，不是“把工具调用交出去、等结果回来”的执行器 ——
+这跟 provider 的契约正好相反（客户端要在自己的权限和文件系统上执行工具）。
 
-结论：在找到「把客户端工具结果写回某个 step」的 RPC 之前，工具轮继续走现在的提示层协议
-（`<tool_call>` 块 → `tool_calls`，结果以 `<tool_result id=…>` 回填），这条路径已经在
-`tools/translate.mjs` 里全覆盖。Agent 通道留给将来的“工具由 Agent 自己执行”模式。
+#### 结论
+
+工具轮继续走文本协议：`<tool_call>` 块 → 真正的 `tool_calls`，客户端执行后以 `<tool_result id=…>` 回填，
+协议文本被流式过滤器挡在客户端之外（`tools/translate.mjs` 覆盖）。
+Agent 通道留给另一种产品形态：工具由 Agent 自己执行（需要把客户端的工具注册成 MCP 给它），
+那是另一套语义，不伪装成 provider 的工具调用。
 ### 7. 转译层（参考 new-api 的结构）
 
 各式一端，中间一份 IR —— 跟 [QuantumNous/new-api](https://github.com/QuantumNous/new-api) 的做法一样，
