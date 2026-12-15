@@ -143,6 +143,7 @@ curl http://127.0.0.1:<port>/v1/messages -H "Content-Type: application/json" `
 | `POST /v1/chat/completions` | OpenAI 兼容，支持 `stream`、`tools`、`reasoning_effort` |
 | `POST /v1/messages` | Anthropic 兼容，支持 `stream`、`tools`、`system`、图片 |
 | `POST /v1/messages/count_tokens` | 估算（LS 无 tokenizer 端点） |
+| `POST /v1beta/models/{model}:generateContent` | Gemini 兼容，含 `streamGenerateContent` |
 
 ### 7. 额度
 
@@ -184,6 +185,8 @@ magpie quota refresh agy-app --json
 ```powershell
 node tools\smoke.mjs    # 起 LS → 列模型 → OpenAI 流 → Anthropic 流 → 一次性(带 usage) → 工具 → 额度
 node tools\thinking.mjs # 17 项断言：思考在两面 × 流式/非流式 都到达，且顺序正确
+node tools\translate.mjs # 16 项断言：三面转译、工具调用、协议文本不泄漏、历史回放
+node tools\fences.mjs   # 普通 Markdown 代码块不被工具过滤器吃掉
 node tools\effort.mjs   # 14 项断言：等级映射、默认 high、旧 id 后缀、无等级模型
 node tools\quota.mjs    # 带上 magpie 之前，先看窗口摊出来是什么样
 ```
@@ -273,13 +276,58 @@ GetModelResponse    → {thinking:"…", thinkingSignature:"…", response:"…"
 插件把它原样放进 Anthropic 的 `thinking` 块（客户端需要原样回传时就有），OpenAI 面按惯例不给它。
 时序与顺序由 language server 决定，插件不重排、不合并。
 
-### 6. 工具调用（提示层模拟）
+### 6. 转译层（参考 new-api 的结构）
 
-LS 拒绝 `tools`，所以工具在提示层模拟：系统提示里给出工具清单和
-```` ```tool_call {"name":…,"arguments":{…}} ``` ```` 的格式，插件把模型输出的块转成
-OpenAI 的 `tool_calls` 或 Anthropic 的 `tool_use`。上游看到的仍是普通对话请求。
+各式一端，中间一份 IR —— 跟 [QuantumNous/new-api](https://github.com/QuantumNous/new-api) 的做法一样，
+不做「每两种格式两两互转」：
 
-### 7. 进程模型
+```
+OpenAI /v1/chat/completions  ─┐
+Anthropic /v1/messages       ─┼─►  IR { system, messages[parts], tools, toolChoice }  ─►  LS 请求
+Gemini /v1beta/…:generateContent ─┘        ▲                                          │
+                                          └──── 回复 { text, calls, thinking, usage } ◄─┘
+```
+
+`translate.mjs` 里的适配器：
+
+| | 入 | 出 |
+| --- | --- | --- |
+| OpenAI | `fromOpenAI`：text / image_url / tool_calls / role:tool | `openAIMessage` + `/v1/chat/completions` 流式 delta |
+| Anthropic | `fromAnthropic`：text / image / tool_use / tool_result / system | `anthropicContent` + `thinking`→`text`→`tool_use` 块 |
+| Gemini | `fromGemini`：text / inlineData / functionCall / functionResponse | `geminiParts`：text / functionCall |
+
+IR 的 part 只有 `text` / `image` / `tool_call` / `tool_result` 四种。历史回放时，
+`tool_call` 渲染成 `<tool_call>{"name":…,"arguments":…}</tool_call>`，`tool_result` 渲染成
+`<tool_result id="…">…</tool_result>`，和系统提示里声明的格式完全一致 —— 模型看到的是它自己写过的格式，
+不会再出现 `[earlier tool call]` 那种把历史摊平成正文的写法。
+
+### 7. 工具调用：协议文本必须挡在流里
+
+LS 没有原生工具（`StreamModelResponse` 明确回 `tools and tool_choice are not supported`），
+所以调用走一段文本协议，系统提示里声明：
+
+```
+<tool_call>{"name":"read","arguments":{"path":"…"}}</tool_call>
+```
+
+关键在 `createStreamFilter()`：模型是**边生成边把这些标签写出来**的，如果直接转发，
+客户端就会看到原始 JSON（这正是之前的 bug —— 截图里那些 `{"name":"read",…}` 气泡）。
+现在按字符流过滤：
+
+* 只在一个请求**声明了工具**时才启用；普通回答里的 `\`\`\`` 代码块原样通过；
+* 尾部若可能是开头（`<tool`、`\`\`\`tool_call` 的前缀）就暂留几字节，确定不是再放行；
+* 命中开头就吞到结尾，解出 `{name, arguments}` 变成 `tool_calls`；
+* 解不出来（不是合法 JSON）就**原样放回去**，而不是让它消失；
+* 一次请求多工具 → 多个块，逐个转成 tool_calls（OpenAI 带 `index`）。
+
+一次性回复走 `parseAssistantText()`：标签块、Markdown `\`\`\`tool_call` 围栏、整段就是一个 JSON 对象，
+三种都认，同样从正文里扣掉。
+
+`tools/translate.mjs` 有 16 项断言覆盖三面：协议文本不出现在正文、tool_calls/tool_use/functionCall 正确、
+参数是合法 JSON、`finish_reason`/`stop_reason` 正确、历史回放不回声协议、Gemini 面 usage 正常。
+`tools/fences.mjs` 断言普通代码块不被过滤器吃掉（有声不声明工具、声明了工具两种）。
+
+### 8. 进程模型
 
 整机只跑一个 language server（App 自己另有一个），由
 `~/.cache/magpie-agy-app/language-server.json` 公告 `{pid, port, csrf, ideVersion}`：
@@ -289,7 +337,7 @@ OpenAI 的 `tool_calls` 或 Anthropic 的 `tool_use`。上游看到的仍是普�
 * 端口被外部杀掉时，下一次请求检测到不应答，清锁重启；
 * `stop()` 只关自己起的那个，附着来的一概不动。
 
-### 8. 模型合并与重名
+### 9. 模型合并与重名
 
 服务端按等级给不同 id，插件按 `-low|-medium|-high|-xhigh|-max` 合并成一个模型 + variants。
 等级→占位符的映射来自 `GetAvailableModels`：
@@ -311,7 +359,7 @@ Gemini 4 Hydrogen (Tiered)              gemini-4-hydrogen-tiered
 Gemini 3.5 Flash Lite (2.5 Flash)       gemini-2.5-flash
 ```
 
-### 9. 图标
+### 10. 图标
 
 magpie 的 icon 字段只收 `https://` 或 `data:image`，写 `"antigravity-color"` 这种名字会被
 `iconOf()` 丢弃。所以 `auth.icon` 给的是 `assets/antigravity.svg` 的 data URI。
@@ -366,7 +414,8 @@ GetUserStatus        userStatus.userTier{id:"g1-pro-tier",name:"Google AI Pro"} 
 ```
 agy-app/
 ├─ index.mjs        Magpie provider：auth（含 usage 钩子、icon）、provider.models、config
-├─ server.mjs       双面网关：OpenAI /v1/chat/completions + Anthropic /v1/messages，工具模拟
+├─ server.mjs       三面网关：OpenAI /v1/chat/completions + Anthropic /v1/messages + Gemini /v1beta
+├─ translate.mjs    IR + 三种方言的入/出适配器、工具协议、流式过滤器
 ├─ connect.mjs      Connect 客户端：unary / server-stream / 错误→HTTP 状态
 ├─ ls.mjs           language server 生命周期：App 的 flag、asar 取版本、单实例锁、健康检查与重启
 ├─ models.mjs       模型表拉取、等级合并、等级→占位符、重名消歧、effortOf
@@ -376,6 +425,8 @@ agy-app/
    ├─ smoke.mjs     端到端自检
    ├─ effort.mjs    等级路由断言
    ├─ thinking.mjs  思考过程断言（两面 × 流式/非流式）
+   ├─ translate.mjs 三面转译与工具调用断言
+   ├─ fences.mjs    Markdown 代码块不被过滤器吃掉
    └─ quota.mjs     额度窗口预览
 ```
 
@@ -387,7 +438,7 @@ agy-app/
 * `media` 不能与 `messages` 同发：带图的一轮降级为单条 `prompt` + `media`（角色写在文本里）。
 * 流式不给 usage；只有一次性调用（`GetModelResponse`）有真实 token 数。
 * 思考过程是否出现由模型决定：`thinkingTokens` 有值而文本为空是正常情况，插件不补写。
-* `tools` 靠提示层模拟，模型不一定听格式（会直接回散文），这是模拟方案的天花板。
+* `tools` 靠文本协议模拟：模型偶尔不按格式写（直接回散文），也偶尔忘记标签 —— 一次性回复还能认出裸 JSON，流式只能靠标签与围栏，认不出就按正文放过。
 * App 不暴露订阅到期日，`until` 用的是 7 天额度窗口的 reset。
 * 与 Google 账号相关的一切风险与 App 直连相同：账号看到的请求就是 App 的请求。
 

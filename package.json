@@ -10,9 +10,12 @@
   "files": [
     "index.mjs",
     "server.mjs",
+    "translate.mjs",
     "ls.mjs",
     "connect.mjs",
     "models.mjs",
+    "signin.mjs",
+    "assets",
     "tools",
     "README.md"
   ],
