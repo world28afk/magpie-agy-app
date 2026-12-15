@@ -129,41 +129,56 @@ try3 thinking=282  thinkTok=327
 
 ### App 怎么处理思考链（逆向）
 
-Antigravity 客户端本身**有**完整思考链，只是走的不是我们用的那条 RPC：
+Antigravity 客户端有完整思考链的**显示位置**，只是那条数据在我们能驱动的 RPC 上并不产生。
 
 | 证据 | 位置 |
 | --- | --- |
 | 界面渲染 `plannerResponse.thinking` / `rawThinking` / `thinkingDuration`，标题写作 “Thought for Ns” | `resources/app.asar` 解出的 `ui_main.js` |
-| `CortexStepPlannerResponse` 有 `raw_thinking = 16`、`thinking_duration = 11`、`tool_calls = 7` | UI bundle 里的 `cortex.proto` 描述符（本仓 `re/` 下有解包） |
+| `CortexStepPlannerResponse` 有 `raw_thinking = 16`、`thinking_duration = 11`、`tool_calls = 7` | UI bundle 里的 `cortex.proto` 描述符 |
 | `supports_raw_thinking` 是模型能力位 | `language_server.exe` 字符串 |
-| 另一条 RPC `exa.api_server_pb.ApiServerService/GetChatMessage` 带 `DeltaRawThinking` | 同上，但**不在本地端口上**：请求落到 UI 的 index.html，说明它属于 Google 侧 api_server |
+| `exa.api_server_pb.ApiServerService/GetChatMessage` 带 `DeltaRawThinking` | 同上，但**不在本地端口上**：请求落到 UI 的 index.html，属于 Google 侧 api_server |
 
-本插件用的 `GetModelResponse` / `StreamModelResponse` 只有 `thinking`（摘要）+ `thinkingSignature`，
-没有 rawThinking；也试过 8 种可能的开关字段（`includeRawThinking`、`include_thoughts` 等），
-返回的 envelope 键始终只有 `deltaThinking / deltaText / stopReason`。
+#### 本插件用的 RPC
 
-#### 走 Agent 流需要什么（探测结果）
+`GetModelResponse` / `StreamModelResponse` 只有 `thinking`（摘要）+ `thinkingSignature`，没有 rawThinking。
+试过 8 种可能的开关字段（`includeRawThinking`、`include_thoughts` 等），返回的 envelope 键始终只有
+`deltaThinking / deltaText / stopReason`。
+
+#### Agent 流：已经打通，但没有更多思考
+
+把 App 那条 Agent 通道跑起来了（`re/` 下有全部探测脚本）：
 
 ```
-StartCascade { source: "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT" }   → { cascadeId: <uuid> }   可用
-StreamCascadeReactiveUpdates { cascadeId }                            → "reactive state is deprecated"（已退役）
-StreamAgentStateUpdates { conversationId }                            → 可用，返回 update{stepsUpdate{...}}
-SendUserCascadeMessage { cascadeId }                                  → 200，但没有把消息送进去
+StartCascade { source: "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT" }   → { cascadeId: <uuid> }
+SendUserCascadeMessage {
+  cascadeId,
+  items: [{ text: "…" }],                                            ← 用户输入在这里
+  cascadeConfig: { plannerConfig: { requestedModel: { model: "MODEL_PLACEHOLDER_M525" } } },
+}                                                                     → {}  （不带 model 会报 "plan model not specified"）
+StreamAgentStateUpdates { conversationId }                            → update{mainTrajectoryUpdate{stepsUpdate{steps[]}}}
 ```
 
-也就是说：**agent 通道是开的，但 `SendUserCascadeMessage` 的载荷还没解开** ——
-`prompt` / `text` / `message` / `userInput` / `step` 等字段名都被静默忽略（protojson 只在类型
-不对时报错，而我们连正确字段名都还没命中），只有 `cascadeConfig` 被认出来是 message 字段。
+步骤流是 `USER_INPUT` → `PLANNER_RESPONSE`（`GENERATING` 若干次后 `DONE`）。plannerResponse 的实际字段：
 
-要真正做到「和 App 完全一致」，还差三件事，都属于 Agent 层的重写：
+```
+response, modifiedResponse, thinkingSignature, messageId, providerAssignedMessageId, stopReason
+```
 
-1. 解出 `SendUserCascadeMessage` 的 request 结构（用户输入在哪个 oneof 里、模型怎么选）；
-2. 读 `StreamAgentStateUpdates` 的 steps 增量，把 plannerResponse 的 `rawThinking` 当思考流；
-3. 工具调用变成 step 里的 `tool_calls`，再把客户端执行结果作为下一步喂回去（App 是靠 actuator 自己执行）。
+**没有 `thinking`，没有 `rawThinking`，也没有 `thinkingDuration`。** 逐条 update 打印过整段序列：
+`thinkingSignature`（644 字节，不透明）在第 7 条 update 出现，`thinking` 一次都没出现。
+换 `MODEL_PLACEHOLDER_M528`（xhigh）、`M402`（Claude Opus 5.5 High）、加 `thinkingLevel: 5`，结果一致。
 
-在此之前，本插件**不假装**有思考：`StreamModelResponse` 有摘要就转，没有就不转。
+对比：同一个模型走 `StreamModelResponse` 时，普通回答**是有** `deltaThinking` 的（300～500 字），
+只有「只输出工具调用」的那一轮没有。
 
-### 思考等级的真实取值
+#### 结论
+
+- App 的 “Thought for Ns” 读的是 `plannerResponse.thinking/rawThinking/thinkingDuration`；在这台机器、
+  这个账号、这个 LS 版本上，Agent 通道**不产生**这些字段，所以 App 那边同样没有内容可画。
+- 能拿到的思考只有 `StreamModelResponse` 的 `deltaThinking`（模型写摘要时才有），插件已原样转发。
+- 没有「官方还没用上的 rawThinking」可捡。之前那个 `<reasoning>` 强制思考是伪造的，已彻底删除；
+  插件现在给什么转什么，不补写。
+### 思考等级的真实取值### 思考等级的真实取值
 
 `thinkingLevel` 只接受 1/2/3/5（4 会被 `Thinking… InvalidArgument` 拒，**100 会被
 `thinking_level 100 is unsupported` 直接拒**），所以映射是：
