@@ -99,97 +99,14 @@ agy-app/claude-opus-5-5        variants: low / medium / high
 
 都没说时用 `high`（Antigravity 自己的默认）；模型没有这一档时取最接近的。
 
-### 5. 思考过程（reasoning）
+### 5. 思考（只在服务端给的时候转发）
 
-两面都有，流式和非流式都有：
+不做任何思考链的模拟：`StreamModelResponse` 的 `deltaThinking`、`GetModelResponse` 的 `thinking`
+有就原样转成 `reasoning_content` / `thinking` 块，没有就不给。
 
-| 面 | 非流式 | 流式 |
-| --- | --- | --- |
-| OpenAI | `message.reasoning_content` + `usage.completion_tokens_details.reasoning_tokens` | `choices[0].delta.reasoning_content` 的增量，先于 `content` |
-| Anthropic | `content[]` 里第一个 `{type:"thinking", thinking, signature}` 块，再是 `text` | `content_block_start{type:"thinking"}` → `thinking_delta` → `signature` → `text` 块（index 依次递增） |
-
-数据来自 language server 的 `StreamModelResponse.deltaThinking` 与
-`GetModelResponse.thinking` / `thinkingSignature`。
-
-**注意**：服务端只在模型真的写下思考时才把它交出来。同一个问题有时返回几百字思路、有时
-`thinkingTokens` 有值但文本为空（模型这次没写摘要）。实测：
-
-```
-try1 thinking=302  thinkTok=314
-try2 thinking=0    thinkTok=247   ← 有思考但没摘要
-try3 thinking=282  thinkTok=327
-```
-
-所以「看不到思考」先确认两件事：是不是问了个不用想的问题；以及模型这次的 `thinkingTokens`
-是否为 0。
-
-**带工具的那一轮**：服务端几乎不写思考摘要（12 次采样里只有 2 次有），因为这一轮它只回了
-一个工具调用。这不是转译层丢数据——Antigravity 自己的客户端不会遇到，它读的是 Agent 流里的原始思考
-（见下一节），而那条通道不在本插件用的 RPC 上。插件不伪造思考：`StreamModelResponse` 给什么就转什么。
-
-### App 怎么处理思考链（逆向）
-
-Antigravity 客户端有完整思考链的**显示位置**，只是那条数据在我们能驱动的 RPC 上并不产生。
-
-| 证据 | 位置 |
-| --- | --- |
-| 界面渲染 `plannerResponse.thinking` / `rawThinking` / `thinkingDuration`，标题写作 “Thought for Ns” | `resources/app.asar` 解出的 `ui_main.js` |
-| `CortexStepPlannerResponse` 有 `raw_thinking = 16`、`thinking_duration = 11`、`tool_calls = 7` | UI bundle 里的 `cortex.proto` 描述符 |
-| `supports_raw_thinking` 是模型能力位 | `language_server.exe` 字符串 |
-| `exa.api_server_pb.ApiServerService/GetChatMessage` 带 `DeltaRawThinking` | 同上，但**不在本地端口上**：请求落到 UI 的 index.html，属于 Google 侧 api_server |
-
-#### 本插件用的 RPC
-
-`GetModelResponse` / `StreamModelResponse` 只有 `thinking`（摘要）+ `thinkingSignature`，没有 rawThinking。
-试过 8 种可能的开关字段（`includeRawThinking`、`include_thoughts` 等），返回的 envelope 键始终只有
-`deltaThinking / deltaText / stopReason`。
-
-#### Agent 流：已经打通，但没有更多思考
-
-把 App 那条 Agent 通道跑起来了（`re/` 下有全部探测脚本）：
-
-```
-StartCascade { source: "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT" }   → { cascadeId: <uuid> }
-SendUserCascadeMessage {
-  cascadeId,
-  items: [{ text: "…" }],                                            ← 用户输入在这里
-  cascadeConfig: { plannerConfig: { requestedModel: { model: "MODEL_PLACEHOLDER_M525" } } },
-}                                                                     → {}  （不带 model 会报 "plan model not specified"）
-StreamAgentStateUpdates { conversationId }                            → update{mainTrajectoryUpdate{stepsUpdate{steps[]}}}
-```
-
-步骤流是 `USER_INPUT` → `PLANNER_RESPONSE`（`GENERATING` 若干次后 `DONE`）。plannerResponse 的实际字段：
-
-```
-response, modifiedResponse, thinkingSignature, messageId, providerAssignedMessageId, stopReason
-```
-
-**没有 `thinking`，没有 `rawThinking`，也没有 `thinkingDuration`。** 逐条 update 打印过整段序列：
-`thinkingSignature`（644 字节，不透明）在第 7 条 update 出现，`thinking` 一次都没出现。
-换 `MODEL_PLACEHOLDER_M528`（xhigh）、`M402`（Claude Opus 5.5 High）、加 `thinkingLevel: 5`，结果一致。
-
-对比：同一个模型走 `StreamModelResponse` 时，普通回答**是有** `deltaThinking` 的（300～500 字），
-只有「只输出工具调用」的那一轮没有。
-
-#### 结论
-
-- App 的 “Thought for Ns” 读的是 `plannerResponse.thinking/rawThinking/thinkingDuration`；在这台机器、
-  这个账号、这个 LS 版本上，Agent 通道**不产生**这些字段，所以 App 那边同样没有内容可画。
-- 能拿到的思考只有 `StreamModelResponse` 的 `deltaThinking`（模型写摘要时才有），插件已原样转发。
-- 没有「官方还没用上的 rawThinking」可捡。之前那个 `<reasoning>` 强制思考是伪造的，已彻底删除；
-  插件现在给什么转什么，不补写。
-### 思考等级的真实取值### 思考等级的真实取值
-
-`thinkingLevel` 只接受 1/2/3/5（4 会被 `Thinking… InvalidArgument` 拒，**100 会被
-`thinking_level 100 is unsupported` 直接拒**），所以映射是：
-
-```
-low=1  medium=2  high=3  xhigh=5  max=5
-```
-
-模型表里 `-xhigh` 那个 id 自带 `thinkingLevel: 100`，现在会被折算成 5 再发；
-之前直接透传 100 会让选 xhigh 的请求 400。
-
+实测（含逆向，证据在「原理」一节）：Antigravity 官方客户端在这台机器上同样看不到思考内容 ——
+Agent 流的 `plannerResponse` 只给 `thinkingSignature`，没有 `thinking` / `rawThinking` /
+`thinkingDuration`，看起来是官方的防蒸馏处理。所以本插件不追求“补出”思考。
 ### 6. 直接用本地网关
 
 插件同时是一个独立 HTTP 服务（OpenAI + Anthropic 双面），不属于 Magpie 的客户端也能用：
@@ -251,7 +168,6 @@ magpie quota refresh agy-app --json
 
 ```powershell
 node tools\smoke.mjs    # 起 LS → 列模型 → OpenAI 流 → Anthropic 流 → 一次性(带 usage) → 工具 → 额度
-node tools\thinking.mjs # 17 项断言：思考在两面 × 流式/非流式 都到达，且顺序正确
 node tools\translate.mjs # 16 项断言：三面转译、工具调用、协议文本不泄漏、历史回放
 node tools\fences.mjs   # 普通 Markdown 代码块不被工具过滤器吃掉
 node tools\filter.mjs   # 16 项断言：reasoning / tool_call / 正文的分流与逐字符流
@@ -334,18 +250,50 @@ Google 的隐式缓存按**前缀**命中，所以插件保证前缀逐字节稳
 这个接口不回传 `cached_tokens`，所以命中没有计数器可读，只能看首字延迟；`cache_read_input_tokens`
 恒为 0 是**上游不报**，不是没命中。
 
-### 5. 思考过程的来源
+### 5. 思考链：官方本身不给
+
+| 通道 | 是否带思考文本 |
+| --- | --- |
+| `StreamModelResponse` / `GetModelResponse`（本插件用） | 只有摘要 `thinking` / `deltaThinking`；`rawThinking` 试过 8 个开关字段都不存在 |
+| Agent 流 `StreamAgentStateUpdates`（App 用） | `plannerResponse` 只有 `thinkingSignature`（不透明），没有 `thinking` / `rawThinking` / `thinkingDuration` |
+| `exa.api_server_pb.ApiServerService/GetChatMessage` | 有 `DeltaRawThinking`，但不在本地端口上（属于 Google 侧 api_server） |
+
+`cortex.proto` 里 `CortexStepPlannerResponse` 定义了 `raw_thinking = 16` / `thinking_duration = 11`，
+客户端 UI 也确实按 `plannerResponse.rawThinking` 渲染，但实测该字段始终为空 —— 换成 M528(xhigh)、
+Claude Opus 5.5 High、加 `thinkingLevel: 5` 都一样。官方客户端因此同样只显示空白思考区，
+看起来是防蒸馏处理。插件只做透传，不补写。
+### 6. Agent 通道：打通了，但还接不了工具轮
+
+App 的 Agent 通道（cascade）已经能完整驱动：
 
 ```
-StreamModelResponse → {deltaThinking:"…"} 连续若干条，再 {deltaText:"…"}
-GetModelResponse    → {thinking:"…", thinkingSignature:"…", response:"…", usage:{thinkingOutputTokens}}
+StartCascade { source: "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT" }   → { cascadeId }
+SendUserCascadeMessage {
+  cascadeId,
+  items: [{ text: "…" }],
+  cascadeConfig: { plannerConfig: { requestedModel: { model: "MODEL_PLACEHOLDER_M525" } } },
+}
+StreamAgentStateUpdates { conversationId }                            → update{mainTrajectoryUpdate{stepsUpdate{steps[]}}}
 ```
 
-`thinkingSignature` 是加密过的思考凭据，App 自己的界面对话里会带回去。
-插件把它原样放进 Anthropic 的 `thinking` 块（客户端需要原样回传时就有），OpenAI 面按惯例不给它。
-时序与顺序由 language server 决定，插件不重排、不合并。
+步骤流 `USER_INPUT` → `PLANNER_RESPONSE`，`plannerResponse.toolCalls` 就是 Agent 自己的工具调用。
 
-### 6. 转译层（参考 new-api 的结构）
+**要把它用于“客户端的工具轮”，还差最关键的一环：客户端工具结果怎么喂回去。** 已排除：
+
+| 尝试 | 结果 |
+| --- | --- |
+| `items: [{ toolResult }]` / `toolCall` / `functionResponse` / `step` / `content` … | 只有 `text` 被识别，其余字段名全部被静默忽略（用 protojson 的类型报错逐个数过 17 个候选） |
+| `SendActionToChatPanel` | `deprecated and unimplemented` |
+| `SendUserCascadeMessage` 带 `items:[{text}]` 再发一次 | 会开新的一轮，不是“接着这一轮” |
+| `HandleCascadeUserInteraction` | 要 `conversationId`；只给 cascadeId 时直接 `fetch failed` |
+
+另外，Agent 的工具是**它自己执行的**（actuator / 它自己的 MCP 配置），不是客户端的那一套；
+把 Agent 当成 provider 用，客户端就拿不到 `tool_calls`，也就无法在自己的权限、自己的文件系统上执行。
+
+结论：在找到「把客户端工具结果写回某个 step」的 RPC 之前，工具轮继续走现在的提示层协议
+（`<tool_call>` 块 → `tool_calls`，结果以 `<tool_result id=…>` 回填），这条路径已经在
+`tools/translate.mjs` 里全覆盖。Agent 通道留给将来的“工具由 Agent 自己执行”模式。
+### 7. 转译层（参考 new-api 的结构）
 
 各式一端，中间一份 IR —— 跟 [QuantumNous/new-api](https://github.com/QuantumNous/new-api) 的做法一样，
 不做「每两种格式两两互转」：
@@ -370,7 +318,7 @@ IR 的 part 只有 `text` / `image` / `tool_call` / `tool_result` 四种。历�
 `<tool_result id="…">…</tool_result>`，和系统提示里声明的格式完全一致 —— 模型看到的是它自己写过的格式，
 不会再出现 `[earlier tool call]` 那种把历史摊平成正文的写法。
 
-### 7. 工具调用：协议文本必须挡在流里
+### 8. 工具调用：协议文本必须挡在流里
 
 LS 没有原生工具（`StreamModelResponse` 明确回 `tools and tool_choice are not supported`），
 所以调用走一段文本协议，系统提示里声明：
@@ -397,7 +345,7 @@ LS 没有原生工具（`StreamModelResponse` 明确回 `tools and tool_choice a
 参数是合法 JSON、`finish_reason`/`stop_reason` 正确、历史回放不回声协议、Gemini 面 usage 正常。
 `tools/fences.mjs` 断言普通代码块不被过滤器吃掉（有声不声明工具、声明了工具两种）。
 
-### 8. 进程模型
+### 9. 进程模型
 
 整机只跑一个 language server（App 自己另有一个），由
 `~/.cache/magpie-agy-app/language-server.json` 公告 `{pid, port, csrf, ideVersion}`：
@@ -407,7 +355,7 @@ LS 没有原生工具（`StreamModelResponse` 明确回 `tools and tool_choice a
 * 端口被外部杀掉时，下一次请求检测到不应答，清锁重启；
 * `stop()` 只关自己起的那个，附着来的一概不动。
 
-### 9. 模型合并与重名
+### 10. 模型合并与重名
 
 服务端按等级给不同 id，插件按 `-low|-medium|-high|-xhigh|-max` 合并成一个模型 + variants。
 等级→占位符的映射来自 `GetAvailableModels`：
@@ -429,7 +377,7 @@ Gemini 4 Hydrogen (Tiered)              gemini-4-hydrogen-tiered
 Gemini 3.5 Flash Lite (2.5 Flash)       gemini-2.5-flash
 ```
 
-### 10. 图标
+### 11. 图标
 
 magpie 的 icon 字段只收 `https://` 或 `data:image`，写 `"antigravity-color"` 这种名字会被
 `iconOf()` 丢弃。所以 `auth.icon` 给的是 `assets/antigravity.svg` 的 data URI。
