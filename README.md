@@ -123,40 +123,9 @@ try3 thinking=282  thinkTok=327
 所以「看不到思考」先确认两件事：是不是问了个不用想的问题；以及模型这次的 `thinkingTokens`
 是否为 0。
 
-**带工具的那一轮**：服务端几乎不写思考摘要（12 次采样里只有 2 次有）。这不是我们没转发 ——
-是它这一轮真的只回了一个工具调用。Antigravity 自己的客户端不会遇到这个问题，因为它读的是
-Agent 流的原始思考（见下节「App 怎么处理思考链」）。
-
-插件为此给了一个开关（**默认关闭**）：`force_thinking`。
-
-| | 开关关（默认） | 开关开 |
-| --- | --- | --- |
-| 工具协议 | 只要求 `<tool_call>` 块 | 先要求一段 `<reasoning>…</reasoning>`，再给块 |
-| 工具轮的思考 | 服务端摘要（常常没有） | 服务端摘要 + 模型的这段说明 |
-| token | 最省 | 每次调用多几十到几百 token，**额度消耗更快** |
-
-开法（Providers 页的插件选项里也有这一项）：
-
-```powershell
-magpie plugin options agy-app '{"force_thinking":true}'
-magpie plugin update          # 让插件宿主重新加载
-# 或设 AGY_APP_FORCE_THINKING=1（要在启动 magpie 前设）
-```
-
-开关状态在下一轮就读到，日志里会有一行：
-
-```
-agy-app: force_thinking on (magpie option)
-```
-
-开启后同一轮看起来是这样：
-
-```
-<reasoning>I will call the read tool to read the contents of C:\tmp\a.txt as requested.</reasoning>
-<tool_call>{"name":"read","arguments":{"path":"C:\\tmp\\a.txt"}}</tool_call>
-```
-
-插件把 `<reasoning>` 拆成思考流、`<tool_call>` 变成调用，正文里一个协议字符都不会留。
+**带工具的那一轮**：服务端几乎不写思考摘要（12 次采样里只有 2 次有），因为这一轮它只回了
+一个工具调用。这不是转译层丢数据——Antigravity 自己的客户端不会遇到，它读的是 Agent 流里的原始思考
+（见下一节），而那条通道不在本插件用的 RPC 上。插件不伪造思考：`StreamModelResponse` 给什么就转什么。
 
 ### App 怎么处理思考链（逆向）
 
@@ -164,18 +133,35 @@ Antigravity 客户端本身**有**完整思考链，只是走的不是我们用�
 
 | 证据 | 位置 |
 | --- | --- |
-| 界面渲染 `plannerResponse.thinking` / `rawThinking` / `thinkingDuration`，标题写作 “Thought for Ns” | `resources/app.asar` 解出的 `ui_main.js`（`thinkingDuration`、`rawThinking` 处） |
-| `CortexStepPlannerResponse` 有 `raw_thinking` / `thinking_duration` 字段；模型能力里有 `supports_raw_thinking` | `language_server.exe` 字符串 |
-| 另一条 RPC：`exa.api_server_pb.GetChatMessageRequest/Response`，响应带 `DeltaRawThinking`，请求侧 `ChatMessagePrompt.RawThinking` | 同上 |
-| 我们用的 `GetModelResponse` / `StreamModelResponse` 只有 `thinking`（摘要）+ `thinkingSignature`，**没有** rawThinking | 实测字段表 |
+| 界面渲染 `plannerResponse.thinking` / `rawThinking` / `thinkingDuration`，标题写作 “Thought for Ns” | `resources/app.asar` 解出的 `ui_main.js` |
+| `CortexStepPlannerResponse` 有 `raw_thinking = 16`、`thinking_duration = 11`、`tool_calls = 7` | UI bundle 里的 `cortex.proto` 描述符（本仓 `re/` 下有解包） |
+| `supports_raw_thinking` 是模型能力位 | `language_server.exe` 字符串 |
+| 另一条 RPC `exa.api_server_pb.ApiServerService/GetChatMessage` 带 `DeltaRawThinking` | 同上，但**不在本地端口上**：请求落到 UI 的 index.html，说明它属于 Google 侧 api_server |
 
-也就是说：
+本插件用的 `GetModelResponse` / `StreamModelResponse` 只有 `thinking`（摘要）+ `thinkingSignature`，
+没有 rawThinking；也试过 8 种可能的开关字段（`includeRawThinking`、`include_thoughts` 等），
+返回的 envelope 键始终只有 `deltaThinking / deltaText / stopReason`。
 
-* 普通回答：`StreamModelResponse` 会流 `deltaThinking`（模型写摘要时才有）。
-* 工具轮：App 走 `StartCascade` → `SendUserCascadeMessage` → `StreamCascadeReactiveUpdates`，
-  plannerResponse 里带着 `rawThinking` 与 `thinkingDuration`，所以界面永远能画出 “Thought for 7s”。
-* 我们这条简单通道拿不到 rawThinking —— 这是 `force_thinking` 存在的理由，也是它的代价
-  （用请求侧的一段文字模拟那段思考）。
+#### 走 Agent 流需要什么（探测结果）
+
+```
+StartCascade { source: "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT" }   → { cascadeId: <uuid> }   可用
+StreamCascadeReactiveUpdates { cascadeId }                            → "reactive state is deprecated"（已退役）
+StreamAgentStateUpdates { conversationId }                            → 可用，返回 update{stepsUpdate{...}}
+SendUserCascadeMessage { cascadeId }                                  → 200，但没有把消息送进去
+```
+
+也就是说：**agent 通道是开的，但 `SendUserCascadeMessage` 的载荷还没解开** ——
+`prompt` / `text` / `message` / `userInput` / `step` 等字段名都被静默忽略（protojson 只在类型
+不对时报错，而我们连正确字段名都还没命中），只有 `cascadeConfig` 被认出来是 message 字段。
+
+要真正做到「和 App 完全一致」，还差三件事，都属于 Agent 层的重写：
+
+1. 解出 `SendUserCascadeMessage` 的 request 结构（用户输入在哪个 oneof 里、模型怎么选）；
+2. 读 `StreamAgentStateUpdates` 的 steps 增量，把 plannerResponse 的 `rawThinking` 当思考流；
+3. 工具调用变成 step 里的 `tool_calls`，再把客户端执行结果作为下一步喂回去（App 是靠 actuator 自己执行）。
+
+在此之前，本插件**不假装**有思考：`StreamModelResponse` 有摘要就转，没有就不转。
 
 ### 思考等级的真实取值
 
@@ -245,7 +231,6 @@ magpie quota refresh agy-app --json
 | `AGY_APP_PORT` | `0`（随机） | 本地网关端口 |
 | `AGY_APP_GEMINI_DIR` | `~/.gemini` | 传 `--gemini_dir` |
 | `AGY_APP_STATE_DIR` | `~/.cache/magpie-agy-app` | 单实例锁文件目录 |
-| `AGY_APP_FORCE_THINKING` | 关 | 等同插件选项 `force_thinking`：工具调用前强制一段思考（多花 token） |
 
 ### 9. 自检
 
@@ -255,7 +240,6 @@ node tools\thinking.mjs # 17 项断言：思考在两面 × 流式/非流式 都
 node tools\translate.mjs # 16 项断言：三面转译、工具调用、协议文本不泄漏、历史回放
 node tools\fences.mjs   # 普通 Markdown 代码块不被工具过滤器吃掉
 node tools\filter.mjs   # 16 项断言：reasoning / tool_call / 正文的分流与逐字符流
-node tools\force-thinking.mjs # 开关开/关各跑一轮工具调用，断言只在开启时才有强制思考
 node tools\thinking-probe.mjs # 打表：各 thinkingLevel 与工具轮下的思考摘要情况
 node tools\effort.mjs   # 14 项断言：等级映射、默认 high、旧 id 后缀、无等级模型
 node tools\quota.mjs    # 带上 magpie 之前，先看窗口摊出来是什么样

@@ -23,14 +23,6 @@ import { unary } from "./connect.mjs"
 
 export const PROVIDER_ID = "agy-app"
 
-// FORCE_THINKING_OPTION asks the model to say what it is about to do before each
-// tool call, and splits that out as the turn's thinking. The language server
-// itself sends a thought summary for normal turns, but a turn that only emits a
-// tool call almost never has one: the App's own client reads raw thinking from
-// the agent stream (cortex plannerResponse.rawThinking), which
-// GetModelResponse/StreamModelResponse don't carry. Off by default: it is extra
-// tokens on every tool call.
-export const FORCE_THINKING_OPTION = "force_thinking"
 const NPM = "@ai-sdk/openai-compatible"
 
 // The Antigravity mark, as a data URI Magpie's icon field carries: it takes an
@@ -55,7 +47,7 @@ function log(line) {
   } catch {}
 }
 
-async function startGateway(pluginOptions = {}, forceThinking = () => false) {
+async function startGateway(pluginOptions = {}) {
   if (gateway) return gateway
   ls = new LanguageServer({ env: process.env, log })
   const server = createGateway({
@@ -65,7 +57,6 @@ async function startGateway(pluginOptions = {}, forceThinking = () => false) {
     onCatalog: (list) => {
       catalog = list
     },
-    forceThinking,
   })
   const want = Number(process.env.AGY_APP_PORT || pluginOptions.port || 0)
   await new Promise((resolve, reject) => {
@@ -220,22 +211,7 @@ async function readQuota({ allowStart = true } = {}) {
 export const AgyAppPlugin = async (input = {}, pluginOptions = {}) => {
   const installed = findLanguageServer()
   const version = installed ? appVersion(installed) : ""
-  void version
-  // read on every turn: flipping the switch in magpie holds from the next turn
-  let saidForce = null
-  const forceThinking = () => {
-    const fromMagpie = input?.magpie?.option?.(PROVIDER_ID, FORCE_THINKING_OPTION)
-    const value = fromMagpie ?? pluginOptions?.[FORCE_THINKING_OPTION] ?? process.env.AGY_APP_FORCE_THINKING
-    const on = value === true || value === "1" || value === "true" || value === "on"
-    if (saidForce !== on) {
-      saidForce = on
-      const why =
-        fromMagpie !== undefined ? "magpie option" : pluginOptions?.[FORCE_THINKING_OPTION] !== undefined ? "plugin options" : process.env.AGY_APP_FORCE_THINKING !== undefined ? "env" : "default"
-      log(`agy-app: force_thinking ${on ? "on" : "off"} (${why})`)
-    }
-    return on
-  }
-  await startGateway(pluginOptions, forceThinking)
+  await startGateway(pluginOptions)
 
   return {
     auth: {
@@ -270,20 +246,6 @@ export const AgyAppPlugin = async (input = {}, pluginOptions = {}) => {
               provider: PROVIDER_ID,
               ...(who.email ? { accountId: who.email, metadata: { email: who.email } } : {}),
             }
-          },
-        },
-      ],
-      options: [
-        {
-          key: FORCE_THINKING_OPTION,
-          label: "Force a thought before each tool call",
-          description:
-            "Ask the model to say what it is about to do before every tool call, and show that as the turn's thinking. Antigravity's language server writes a thought summary for normal turns, but a turn that only calls a tool almost never has one, so a tool loop can look thoughtless. This costs extra tokens on every step (quota is used faster).",
-          default: false,
-          labels: { zh: "强制每次工具调用前先思考", "zh-TW": "強制每次工具呼叫前先思考" },
-          descriptions: {
-            zh: "要求模型在每次工具调用前先说明这一步要做什么、为什么，并把这段内容作为本轮思考显示出来。Antigravity 的 language server 对普通回答会给思考摘要，但只输出工具调用时几乎没有；开启后每步都会多花 token（额度消耗更快）。",
-            "zh-TW": "要求模型在每次工具呼叫前先說明這一步要做什麼、為什麼，並把這段內容作為本輪思考顯示。Antigravity 的 language server 對一般回答會給思考摘要，但只輸出工具呼叫時幾乎沒有；開啟後每步都會多花 token（額度消耗更快）。",
           },
         },
       ],

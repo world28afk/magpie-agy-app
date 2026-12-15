@@ -29,22 +29,13 @@ import { createHash, randomUUID } from "node:crypto"
 
 const OPEN = "<tool_call>"
 const CLOSE = "</tool_call>"
-const REASON_OPEN = "<reasoning>"
-const REASON_CLOSE = "</reasoning>"
 const RESULT_OPEN = "<tool_result"
 const FENCE_OPEN = "```tool_call"
 const FENCE_CLOSE = "```"
 
-// toolProtocol is what the model is told about calling tools.
-//
-// forceThinking adds the <reasoning></reasoning> part. The language server sends
-// its own thought summary (deltaThinking / thinking), but a turn that only emits
-// a tool call almost never has one — the App's own client doesn't hit this
-// because it reads raw thinking from the agent stream (cortex plannerResponse),
-// which GetModelResponse/StreamModelResponse don't carry. Asking the model to
-// say what it is about to do, and splitting that out as thinking, is what makes
-// a tool loop show reasoning here. It costs tokens, hence off by default.
-export function toolProtocol(tools, toolChoice, forceThinking = false) {
+// toolProtocol is what the model is told about calling tools: one
+// <tool_call></tool_call> block per call and nothing else in that turn.
+export function toolProtocol(tools, toolChoice) {
   if (!tools.length) return ""
   const list = tools
     .map((t) => `- ${t.name}: ${t.description || "(no description)"}\n  JSON Schema: ${JSON.stringify(t.parameters || { type: "object", properties: {} })}`)
@@ -57,26 +48,15 @@ export function toolProtocol(tools, toolChoice, forceThinking = false) {
         : typeof toolChoice === "object"
           ? `Call the tool "${toolChoice.name}" this turn.`
           : "Call a tool only when it is needed."
-
-  const head = forceThinking
-    ? [
-        "When you use a tool, this turn has two parts and nothing else:",
-        "1. your reasoning for this step, wrapped in <reasoning></reasoning> (one or two sentences: what you are about to do and why)",
-        "2. one <tool_call></tool_call> block per call, each holding JSON:",
-      ]
-    : ["You can call the tools below. To call one, answer with one block per call and nothing else:", OPEN]
-
   return [
     "",
     "# Tools",
-    ...head,
-    ...(forceThinking ? [OPEN] : []),
+    "You can call the tools below. To call one, answer with one block per call and nothing else:",
+    OPEN,
     '{"name":"<tool name>","arguments":{<arguments as JSON>}}',
     CLOSE,
     rule,
-    forceThinking
-      ? "Do not put the blocks in Markdown fences, do not explain the call after the blocks, and never repeat a block from earlier in the conversation."
-      : "Do not write these blocks as Markdown fences, do not explain the call in the same turn, and never repeat a block from earlier in the conversation.",
+    "Do not write these blocks as Markdown fences, do not explain the call in the same turn, and never repeat a block from earlier in the conversation.",
     "",
     list,
     "",
@@ -256,8 +236,8 @@ export function fromGemini(body) {
 
 // renderForLs turns the IR into GetModelResponseRequest fields. `media` can't
 // travel with `messages`, so a conversation with images goes as one prompt.
-export function renderForLs(ir, { model, thinkingLevel, conversationId, forceThinking = false }) {
-  const system = [ir.system, toolProtocol(ir.tools, ir.toolChoice, forceThinking)].filter(Boolean).join("\n")
+export function renderForLs(ir, { model, thinkingLevel, conversationId }) {
+  const system = [ir.system, toolProtocol(ir.tools, ir.toolChoice)].filter(Boolean).join("\n")
   const intent = ir.toolChoice && ir.tools.length ? "tools" : "chat"
   const request = { model, thinkingLevel, conversationId }
   if (system.trim()) request.systemPrompt = system
@@ -309,19 +289,12 @@ function sha(text) {
 
 // ---------------------------------------------------------------- reply in
 
-// parseAssistantText pulls tool calls and the reasoning block out of an answer.
+// parseAssistantText pulls tool calls out of an answer.
 // The declared protocol is the tagged block; a Markdown fence or a bare JSON
 // object is accepted too, since a model occasionally forgets the tag.
 export function parseAssistantText(text) {
   const calls = []
   let rest = String(text || "")
-  let reasoning = ""
-
-  const reasonRe = new RegExp(`${escape(REASON_OPEN)}([\\s\\S]*?)${escape(REASON_CLOSE)}`, "g")
-  rest = rest.replace(reasonRe, (m, inner) => {
-    reasoning += (reasoning ? "\n" : "") + inner.trim()
-    return ""
-  })
 
   const take = (raw) => {
     let parsed = null
@@ -350,7 +323,7 @@ export function parseAssistantText(text) {
   if (!calls.length && /^[[{]/.test(trimmed) && trimmed.length < 32_000) {
     if (take(trimmed)) rest = ""
   }
-  return { text: rest.replace(/\n{3,}/g, "\n\n").trim(), calls, reasoning: reasoning.trim() }
+  return { text: rest.replace(/\n{3,}/g, "\n\n").trim(), calls }
 }
 
 function escape(s) {
@@ -360,32 +333,19 @@ function escape(s) {
 // ---------------------------------------------------------------- stream filter
 
 // createStreamFilter keeps the tool protocol away from the client while the
-// answer streams, and splits what is left into the answer and the model's
-// reasoning for this step.
-//
-//   <reasoning>…</reasoning>      → reasoning (the client shows it as thinking)
-//   <tool_call>{…}</tool_call>    → a tool call
-//   anything else                → answer text
+// answer streams: <tool_call>…</tool_call> blocks are swallowed and become calls,
+// everything else is answer text.
 //
 // Only the declared openers count, and only when the request offered tools: a
 // Markdown code fence in a normal answer must pass through untouched, and a
 // block that turns out not to be valid JSON is put back as text rather than
 // disappearing.
 export function createStreamFilter({ enabled = true } = {}) {
-  const CALL_OPENERS = [OPEN, FENCE_OPEN]
-  const openers = enabled ? [REASON_OPEN, ...CALL_OPENERS] : []
+  const openers = enabled ? [OPEN, FENCE_OPEN] : []
   let buf = ""
-  let mode = "text" // "text" | "reason" | "call"
-  let openerUsed = ""
+  let mode = "text" // "text" | "call"
   let closer = CLOSE
   const calls = []
-
-  const holdTail = (closerText) => {
-    for (let n = Math.min(closerText.length - 1, buf.length); n > 0; n--) {
-      if (buf.endsWith(closerText.slice(0, n))) return n
-    }
-    return 0
-  }
 
   const tailOfAnyOpener = () => {
     let hold = 0
@@ -419,54 +379,36 @@ export function createStreamFilter({ enabled = true } = {}) {
   }
 
   return {
-    // feed returns what is safe to send now
+    // feed returns the text that is safe to send now
     feed(delta) {
       buf += delta
-      const out = { text: "", reasoning: "" }
+      let out = ""
       for (;;) {
         if (mode === "text") {
           if (!openers.length) {
-            out.text += buf
+            // nothing to look for: hand everything over and forget it, or the
+            // next feed would send the same bytes again
+            const all = buf
             buf = ""
-            return out
+            return all
           }
           const at = openers.map((o) => ({ o, i: buf.indexOf(o) })).filter((x) => x.i >= 0).sort((a, b) => a.i - b.i)[0]
           if (!at) {
             const hold = tailOfAnyOpener()
-            out.text += buf.slice(0, buf.length - hold)
+            out += buf.slice(0, buf.length - hold)
             buf = buf.slice(buf.length - hold)
             return out
           }
-          out.text += buf.slice(0, at.i)
+          out += buf.slice(0, at.i)
           buf = buf.slice(at.i + at.o.length)
-          openerUsed = at.o
-          if (at.o === REASON_OPEN) {
-            mode = "reason"
-            closer = REASON_CLOSE
-          } else {
-            mode = "call"
-            closer = at.o === FENCE_OPEN ? FENCE_CLOSE : CLOSE
-          }
+          mode = "call"
+          closer = at.o === FENCE_OPEN ? FENCE_CLOSE : CLOSE
           continue
         }
-        if (mode === "reason") {
-          const end = buf.indexOf(closer)
-          if (end >= 0) {
-            out.reasoning += buf.slice(0, end)
-            buf = buf.slice(end + closer.length)
-            mode = "text"
-            continue
-          }
-          const hold = holdTail(closer)
-          out.reasoning += buf.slice(0, buf.length - hold)
-          buf = buf.slice(buf.length - hold)
-          return out
-        }
-        // mode === "call"
         const end = buf.indexOf(closer)
         if (end < 0) {
           if (buf.length > 16_000) {
-            out.text += openerUsed + buf
+            out += buf
             buf = ""
             mode = "text"
           }
@@ -475,28 +417,21 @@ export function createStreamFilter({ enabled = true } = {}) {
         const inner = buf.slice(0, end)
         buf = buf.slice(end + closer.length)
         mode = "text"
-        if (!takeCall(inner)) out.text += openerUsed + inner + closer
+        // not a call after all: keep it visible instead of eating it
+        if (!takeCall(inner)) out += (closer === FENCE_CLOSE ? FENCE_OPEN : OPEN) + inner + closer
       }
     },
     // end flushes the tail; a trailing call with no closing tag is still taken
     end() {
-      const out = { text: "", reasoning: "" }
       const tail = buf
       buf = ""
-      if (!tail) return out
-      if (mode === "reason") {
-        out.reasoning += tail
-        mode = "text"
-        return out
-      }
+      if (!tail) return ""
       if (mode === "call") {
         mode = "text"
-        if (takeCall(tail)) return out
-        out.text += openerUsed + tail
-        return out
+        if (takeCall(tail)) return ""
+        return (closer === FENCE_CLOSE ? FENCE_OPEN : OPEN) + tail
       }
-      out.text = tail
-      return out
+      return tail
     },
     calls,
   }
@@ -552,3 +487,4 @@ export function estimateTokens(text) {
   for (const ch of text) n += ch.charCodeAt(0) > 0x2e80 ? 1 : 0.27
   return Math.max(1, Math.round(n))
 }
+

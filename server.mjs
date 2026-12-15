@@ -32,7 +32,7 @@ import {
 
 const FACE = { openai: "openai", anthropic: "anthropic", gemini: "gemini" }
 
-export function createGateway({ ls, log = () => {}, getCatalog = () => null, onCatalog = () => {}, forceThinking = () => false }) {
+export function createGateway({ ls, log = () => {}, getCatalog = () => null, onCatalog = () => {} }) {
   let catalog = null
 
   async function ensure() {
@@ -63,7 +63,7 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
     const effort = ctx.effort
     const { entry, level, model, thinkingLevel } = resolveModel(list(), wanted.replace(/^agy-app\//, ""), effort)
     const conversationId = conversationOf(ctx.headers, ir)
-    const { request, intent } = renderForLs(ir, { model, thinkingLevel, conversationId, forceThinking: forceThinking() })
+    const { request, intent } = renderForLs(ir, { model, thinkingLevel, conversationId })
     void entry
     log(
       `agy-app: turn ${face} model=${wanted} effort=${JSON.stringify(effort || "")} level=${level || "-"} → ${model} (thinkingLevel ${thinkingLevel}) tools=${ir.tools.length} intent=${intent} stream=${ctx.streamed}`,
@@ -74,23 +74,19 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
     if (!ctx.streamed) {
       const out = await unary(ls.base, ls.csrf, "GetModelResponse", request, { timeoutMs: 900_000, signal: ctx.signal })
       const parsed = parseAssistantText(out?.response ?? "")
-      // the server's own thought summary and the protocol's reasoning block are
-      // both the model's thinking: a tool turn only ever has the second
-      const native = typeof out?.thinking === "string" ? out.thinking : ""
-      const thinking = [native, parsed.reasoning].filter(Boolean).join("\n").trim()
+      const thinking = typeof out?.thinking === "string" ? out.thinking : ""
       const usage = usageOf(out?.usage, estimateTokens(JSON.stringify(request)), estimateTokens(parsed.text))
       return {
         text: parsed.text,
         calls: parsed.calls,
         thinking,
         thinkingSignature: typeof out?.thinkingSignature === "string" ? out.thinkingSignature : "",
-        usage: { ...usage, reasoning: usage.reasoning || (thinking ? estimateTokens(thinking) : 0) },
+        usage,
       }
     }
 
     // streaming: only what the filter lets through reaches the client. The
-    // filter looks for the protocol when the request offered tools, and splits
-    // the model's <reasoning> out into the thinking stream
+    // filter looks for the protocol when the request offered tools
     const filter = createStreamFilter({ enabled: ir.tools.length > 0 })
     let text = ""
     let thinking = ""
@@ -115,19 +111,11 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       }
       if (msg.deltaText) {
         const safe = filter.feed(msg.deltaText)
-        if (safe.reasoning) {
-          thinking += safe.reasoning
-          await ctx.onThinking(safe.reasoning)
-        }
-        if (safe.text) await deliver(safe.text)
+        if (safe) await deliver(safe)
       }
     }
     const tail = filter.end()
-    if (tail.reasoning) {
-      thinking += tail.reasoning
-      await ctx.onThinking(tail.reasoning)
-    }
-    if (tail.text) await deliver(tail.text)
+    if (tail) await deliver(tail)
     if (!filter.calls.length && pendingSpace) {
       text += pendingSpace
       await ctx.onText(pendingSpace)
@@ -476,3 +464,4 @@ function readBody(req) {
 }
 
 export { FACE, toolProtocol }
+

@@ -1,5 +1,6 @@
-// Unit checks for the protocol filter: reasoning, calls, plain text, fenced code.
-import { createStreamFilter, parseAssistantText } from "../translate.mjs"
+// Unit checks for the protocol filter: calls, plain text, fenced code, malformed
+// blocks. Reasoning is not part of the protocol any more.
+import { createStreamFilter, parseAssistantText, toolProtocol } from "../translate.mjs"
 
 let failed = 0
 function check(label, got, want) {
@@ -11,10 +12,9 @@ function check(label, got, want) {
 // a whole tagged turn arrives in one chunk
 {
   const f = createStreamFilter({ enabled: true })
-  const a = f.feed('<reasoning>I will read a.txt</reasoning><tool_call>{"name":"read","arguments":{"path":"a.txt"}}</tool_call>')
+  const a = f.feed('<tool_call>{"name":"read","arguments":{"path":"a.txt"}}</tool_call>')
   const b = f.end()
-  check("reasoning split out", a.reasoning, "I will read a.txt")
-  check("no protocol in text", a.text + b.text, "")
+  check("no protocol in text", a + b, "")
   check("call parsed", f.calls.map((c) => `${c.name}:${c.args.path}`), ["read:a.txt"])
 }
 
@@ -22,27 +22,11 @@ function check(label, got, want) {
 {
   const f = createStreamFilter({ enabled: true })
   let text = ""
-  let reasoning = ""
-  const all = '<reasoning>Plan: read a.txt then b.txt</reasoning><tool_call>{"name":"read","arguments":{"path":"a.txt"}}</tool_call>'
-  for (const ch of all) {
-    const o = f.feed(ch)
-    text += o.text
-    reasoning += o.reasoning
-  }
-  const tail = f.end()
-  check("char-by-char reasoning", reasoning + tail.reasoning, "Plan: read a.txt then b.txt")
-  check("char-by-char no leak", text + tail.text, "")
+  const all = 'Let me look.\n<tool_call>{"name":"read","arguments":{"path":"a.txt"}}</tool_call>'
+  for (const ch of all) text += f.feed(ch)
+  text += f.end()
+  check("char-by-char text", text, "Let me look.\n")
   check("char-by-char call", f.calls.length, 1)
-}
-
-// reasoning plus a spoken answer, no call
-{
-  const f = createStreamFilter({ enabled: true })
-  const a = f.feed("<reasoning>Just a question</reasoning>The answer is 391.")
-  const b = f.end()
-  check("reasoning without call", a.reasoning, "Just a question")
-  check("answer text kept", a.text + b.text, "The answer is 391.")
-  check("no call invented", f.calls.length, 0)
 }
 
 // a fenced code block in a normal answer is not eaten
@@ -50,8 +34,8 @@ function check(label, got, want) {
   const f = createStreamFilter({ enabled: true })
   const src = "```python\nprint(1)\n```"
   let text = ""
-  for (const ch of src) text += f.feed(ch).text
-  text += f.end().text
+  for (const ch of src) text += f.feed(ch)
+  text += f.end()
   check("code fence survives", text, src)
 }
 
@@ -60,20 +44,28 @@ function check(label, got, want) {
   const f = createStreamFilter({ enabled: true })
   const bad = "<tool_call>not json</tool_call>"
   let text = ""
-  for (const ch of bad) text += f.feed(ch).text
-  text += f.end().text
+  for (const ch of bad) text += f.feed(ch)
+  text += f.end()
   check("bad block returned as text", text, bad)
 }
 
-// one-shot parsing takes the reasoning out too
+// one-shot parsing
 {
-  const one = parseAssistantText('<reasoning>why</reasoning><tool_call>{"name":"read","arguments":{"path":"b"}}</tool_call>')
-  check("parse reasoning", one.reasoning, "why")
-  check("parse text empty", one.text, "")
+  const one = parseAssistantText('<tool_call>{"name":"read","arguments":{"path":"b"}}</tool_call>')
   check("parse call", one.calls.map((c) => c.name), ["read"])
-  const two = parseAssistantText("Line one.\n\n```tool_call\n{\"name\":\"glob\",\"arguments\":{\"pattern\":\"*\"}}\n```")
+  check("parse text empty", one.text, "")
+  const two = parseAssistantText('Line one.\n\n```tool_call\n{"name":"glob","arguments":{"pattern":"*"}}\n```')
   check("parse fence call", two.calls.map((c) => c.name), ["glob"])
   check("parse fence text", two.text, "Line one.")
+  const three = parseAssistantText('{"name":"read","arguments":{"path":"c"}}')
+  check("parse bare json call", three.calls.length, 1)
+}
+
+// the protocol says nothing about reasoning
+{
+  const proto = toolProtocol([{ name: "read", description: "r", parameters: { type: "object" } }], "auto")
+  check("protocol has no reasoning block", /reasoning/i.test(proto), false)
+  check("protocol still asks for tool_call", /<tool_call>/.test(proto), true)
 }
 
 console.log(failed ? `${failed} check(s) failed` : "FILTER OK")
