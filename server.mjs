@@ -141,8 +141,11 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
         thinkingSignature: "",
         usage: { input: estimateTokens(JSON.stringify(request)), output: estimateTokens(text), reasoning: estimateTokens(thinking) },
         empty,
-        // no stop reason and nothing at all is the signature of a generation the
-        // service dropped (a safety filter), not of an unfinished turn
+        stop: lastStop,
+        // the language server says so itself when its content filter drops the
+        // turn: STOP_REASON_CONTENT_FILTER, with no text at all
+        filtered: lastStop === "STOP_REASON_CONTENT_FILTER",
+        // no stop reason and nothing at all is the other shape of a dropped turn
         dropped: !lastStop && !seen,
       }
     }
@@ -152,14 +155,16 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       // measured: a turn the service drops comes back with a stop reason and not
       // one byte of text, on every model of the account, after 40-90s. Asking
       // again just repeats that wait, so it is reported once, plainly.
-      log(`agy-app: empty answer face=${face} model=${model} dropped=${reply.dropped}`)
+      log(`agy-app: empty answer face=${face} model=${model} stop=${reply.stop || "(none)"} filtered=${reply.filtered}`)
       throw Object.assign(
         new Error(
-          "agy-app: Antigravity returned an empty answer for this turn. It produced no text and no tool call" +
-            " (the same request is dropped on every model of this account), which is what its silent content filter" +
-            " looks like from here. Rephrase, or send this turn to another provider.",
+          reply.filtered
+            ? "agy-app: Antigravity's content filter dropped this turn (STOP_REASON_CONTENT_FILTER): no text and no tool call came back, and the same request is dropped on every model of the account. Rephrase it, or send this turn to another provider."
+            : "agy-app: Antigravity returned an empty answer for this turn (no text and no tool call). Rephrase it, or send this turn to another provider.",
         ),
-        { status: 502, code: "empty_answer" },
+        // 4xx on purpose: magpie retries a 5xx as transient, which turns a
+        // filtered turn into an endless round of identical requests
+        { status: 422, code: "content_filtered" },
       )
     }
     return reply
@@ -203,16 +208,30 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
 
     const id = `chatcmpl-${randomUUID().replace(/-/g, "")}`
     const created = Math.floor(Date.now() / 1000)
-    openSse(res)
     const send = (delta, extra = {}) =>
       res.write(
         `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: body.model, choices: [{ index: 0, delta, finish_reason: null }], ...extra })}\n\n`,
       )
-    send({ role: "assistant", content: "" })
-    ctx.onThinking = async (d) => send({ reasoning_content: d })
-    ctx.onText = async (t) => send({ content: t })
+    // headers leave with the first byte of an answer: a turn that ends empty is
+    // then still an HTTP status, instead of a stream that looks broken
+    let started = false
+    const start = () => {
+      if (started) return
+      started = true
+      openSse(res)
+      send({ role: "assistant", content: "" })
+    }
+    ctx.onThinking = async (d) => {
+      start()
+      send({ reasoning_content: d })
+    }
+    ctx.onText = async (t) => {
+      start()
+      send({ content: t })
+    }
     try {
       const reply = await turn(ir, ctx, "openai")
+      start()
       reply.calls.forEach((call, i) =>
         send({
           tool_calls: [{ index: i, id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args ?? {}) } }],
@@ -235,6 +254,7 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       )
       res.write("data: [DONE]\n\n")
     } catch (err) {
+      if (!started) throw err
       log(`agy-app: stream failed: ${err.message}`)
       res.write(`data: ${JSON.stringify({ error: { message: err.message, type: "api_error" } })}\n\n`)
       res.write("data: [DONE]\n\n")
@@ -279,24 +299,29 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       return
     }
 
-    openSse(res)
     const send = (event, data) => {
       res.write(`event: ${event}\n`)
       res.write(`data: ${JSON.stringify(data)}\n\n`)
     }
-    send("message_start", {
-      type: "message_start",
-      message: {
-        id,
-        type: "message",
-        role: "assistant",
-        model: body.model,
-        content: [],
-        stop_reason: null,
-        stop_sequence: null,
-        usage: { input_tokens: 0, output_tokens: 0 },
-      },
-    })
+    let started = false
+    const start = () => {
+      if (started) return
+      started = true
+      openSse(res)
+      send("message_start", {
+        type: "message_start",
+        message: {
+          id,
+          type: "message",
+          role: "assistant",
+          model: body.model,
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 0, output_tokens: 0 },
+        },
+      })
+    }
     let index = -1
     let open = ""
     const openBlock = (type) => {
@@ -311,15 +336,18 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       })
     }
     ctx.onThinking = async (d) => {
+      start()
       openBlock("thinking")
       send("content_block_delta", { type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: d } })
     }
     ctx.onText = async (t) => {
+      start()
       openBlock("text")
       send("content_block_delta", { type: "content_block_delta", index, delta: { type: "text_delta", text: t } })
     }
     try {
       const reply = await turn(ir, ctx, "anthropic")
+      start()
       if (!open) openBlock("text")
       if (open) send("content_block_stop", { type: "content_block_stop", index })
       let at = index + 1
@@ -341,6 +369,7 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       })
       send("message_stop", { type: "message_stop" })
     } catch (err) {
+      if (!started) throw err
       log(`agy-app: stream failed: ${err.message}`)
       send("error", { type: "error", error: { type: "api_error", message: err.message } })
     }
@@ -381,12 +410,23 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       )
       return
     }
-    openSse(res)
     const send = (chunk) => res.write(`data: ${JSON.stringify(chunk)}\n\n`)
-    ctx.onThinking = async () => {}
-    ctx.onText = async (t) => send({ candidates: [{ content: { role: "model", parts: [{ text: t }] }, index: 0 }] })
+    let started = false
+    const start = () => {
+      if (started) return
+      started = true
+      openSse(res)
+    }
+    ctx.onThinking = async () => {
+      start()
+    }
+    ctx.onText = async (t) => {
+      start()
+      send({ candidates: [{ content: { role: "model", parts: [{ text: t }] }, index: 0 }] })
+    }
     try {
       const reply = await turn(ir, ctx, "gemini")
+      start()
       for (const call of reply.calls) {
         send({ candidates: [{ content: { role: "model", parts: [{ functionCall: { name: call.name, args: call.args ?? {} } }] }, index: 0 }] })
       }
@@ -399,6 +439,7 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
         },
       })
     } catch (err) {
+      if (!started) throw err
       log(`agy-app: stream failed: ${err.message}`)
       send({ error: { code: 502, message: err.message, status: "INTERNAL" } })
     }
