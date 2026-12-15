@@ -18,14 +18,26 @@
 
 * provider id：`agy-app`
 * 模型名：`agy-app/<model>`，例如 `agy-app/gemini-4-hydrogen`、`agy-app/claude-opus-5-5`
-* 依赖：本机装有 Antigravity App（≥ 2.40 验证过）、并在 App 里用 Google 登录过
+* **必须先装 Antigravity App**：<https://antigravity.google/download/>（验证过 2.40.0），
+  并在 App 里用 Google 登录一次。本插件跑的就是它装出来的 `resources/bin/language_server.exe`，
+  没装 App 就没有可用的通道（不回退到任何别的通道）
 * 不需要：`agy` CLI、ACP、终端自动化
 
 ---
 
 ## 一、使用方式
 
-### 1. 安装
+### 1. 安装 Antigravity App
+
+<https://antigravity.google/download/> — 装完打开一次、用 Google 登录，然后关掉都行（本插件会自己
+起它的 language server，不需要 App 窗口开着）。
+
+```powershell
+# 装好后应存在这个文件，插件就是跑它
+Test-Path "$env:LOCALAPPDATA\Programs\antigravity\resources\bin\language_server.exe"
+```
+
+### 2. 装插件
 
 ```powershell
 # 从本地目录装（开发中）
@@ -41,7 +53,7 @@ magpie plugin add github:world28afk/magpie-agy-app
 agy-app (Antigravity App (local), 22 models)  not signed in
 ```
 
-### 2. 登录
+### 3. 登录
 
 ```powershell
 magpie plugin login agy-app
@@ -60,7 +72,7 @@ App 没登录时 authorize 会失败并提示先去 App 里用 Google 登录。
 "y`n1`n" | magpie plugin login agy-app --no-open
 ```
 
-### 3. 用模型
+### 4. 用模型
 
 Magpie 的 Providers 页里选中 `agy-app/<model>`，或写进路由组；OpenCode 里模型串是：
 
@@ -87,7 +99,31 @@ agy-app/claude-opus-5-5        variants: low / medium / high
 
 都没说时用 `high`（Antigravity 自己的默认）；模型没有这一档时取最接近的。
 
-### 4. 直接用本地网关
+### 5. 思考过程（reasoning）
+
+两面都有，流式和非流式都有：
+
+| 面 | 非流式 | 流式 |
+| --- | --- | --- |
+| OpenAI | `message.reasoning_content` + `usage.completion_tokens_details.reasoning_tokens` | `choices[0].delta.reasoning_content` 的增量，先于 `content` |
+| Anthropic | `content[]` 里第一个 `{type:"thinking", thinking, signature}` 块，再是 `text` | `content_block_start{type:"thinking"}` → `thinking_delta` → `signature` → `text` 块（index 依次递增） |
+
+数据来自 language server 的 `StreamModelResponse.deltaThinking` 与
+`GetModelResponse.thinking` / `thinkingSignature`。
+
+**注意**：服务端只在模型真的写下思考时才把它交出来。同一个问题有时返回几百字思路、有时
+`thinkingTokens` 有值但文本为空（模型这次没写摘要）。实测：
+
+```
+try1 thinking=302  thinkTok=314
+try2 thinking=0    thinkTok=247   ← 有思考但没摘要
+try3 thinking=282  thinkTok=327
+```
+
+所以「看不到思考」先确认两件事：是不是问了个不用想的问题；以及模型这次的 `thinkingTokens`
+是否为 0。插件不伪造、不补写思考内容。
+
+### 6. 直接用本地网关
 
 插件同时是一个独立 HTTP 服务（OpenAI + Anthropic 双面），不属于 Magpie 的客户端也能用：
 
@@ -108,7 +144,7 @@ curl http://127.0.0.1:<port>/v1/messages -H "Content-Type: application/json" `
 | `POST /v1/messages` | Anthropic 兼容，支持 `stream`、`tools`、`system`、图片 |
 | `POST /v1/messages/count_tokens` | 估算（LS 无 tokenizer 端点） |
 
-### 5. 额度
+### 7. 额度
 
 Providers 页直接读 App 用量面板所用的那个 RPC：
 
@@ -132,7 +168,7 @@ magpie quota agy-app --json
 magpie quota refresh agy-app --json
 ```
 
-### 6. 环境变量
+### 8. 环境变量
 
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
@@ -143,10 +179,11 @@ magpie quota refresh agy-app --json
 | `AGY_APP_GEMINI_DIR` | `~/.gemini` | 传 `--gemini_dir` |
 | `AGY_APP_STATE_DIR` | `~/.cache/magpie-agy-app` | 单实例锁文件目录 |
 
-### 7. 自检
+### 9. 自检
 
 ```powershell
 node tools\smoke.mjs    # 起 LS → 列模型 → OpenAI 流 → Anthropic 流 → 一次性(带 usage) → 工具 → 额度
+node tools\thinking.mjs # 17 项断言：思考在两面 × 流式/非流式 都到达，且顺序正确
 node tools\effort.mjs   # 14 项断言：等级映射、默认 high、旧 id 后缀、无等级模型
 node tools\quota.mjs    # 带上 magpie 之前，先看窗口摊出来是什么样
 ```
@@ -225,13 +262,24 @@ Google 的隐式缓存按**前缀**命中，所以插件保证前缀逐字节稳
 这个接口不回传 `cached_tokens`，所以命中没有计数器可读，只能看首字延迟；`cache_read_input_tokens`
 恒为 0 是**上游不报**，不是没命中。
 
-### 5. 工具调用（提示层模拟）
+### 5. 思考过程的来源
+
+```
+StreamModelResponse → {deltaThinking:"…"} 连续若干条，再 {deltaText:"…"}
+GetModelResponse    → {thinking:"…", thinkingSignature:"…", response:"…", usage:{thinkingOutputTokens}}
+```
+
+`thinkingSignature` 是加密过的思考凭据，App 自己的界面对话里会带回去。
+插件把它原样放进 Anthropic 的 `thinking` 块（客户端需要原样回传时就有），OpenAI 面按惯例不给它。
+时序与顺序由 language server 决定，插件不重排、不合并。
+
+### 6. 工具调用（提示层模拟）
 
 LS 拒绝 `tools`，所以工具在提示层模拟：系统提示里给出工具清单和
 ```` ```tool_call {"name":…,"arguments":{…}} ``` ```` 的格式，插件把模型输出的块转成
 OpenAI 的 `tool_calls` 或 Anthropic 的 `tool_use`。上游看到的仍是普通对话请求。
 
-### 6. 进程模型
+### 7. 进程模型
 
 整机只跑一个 language server（App 自己另有一个），由
 `~/.cache/magpie-agy-app/language-server.json` 公告 `{pid, port, csrf, ideVersion}`：
@@ -241,7 +289,7 @@ OpenAI 的 `tool_calls` 或 Anthropic 的 `tool_use`。上游看到的仍是普�
 * 端口被外部杀掉时，下一次请求检测到不应答，清锁重启；
 * `stop()` 只关自己起的那个，附着来的一概不动。
 
-### 7. 模型合并与重名
+### 8. 模型合并与重名
 
 服务端按等级给不同 id，插件按 `-low|-medium|-high|-xhigh|-max` 合并成一个模型 + variants。
 等级→占位符的映射来自 `GetAvailableModels`：
@@ -263,7 +311,7 @@ Gemini 4 Hydrogen (Tiered)              gemini-4-hydrogen-tiered
 Gemini 3.5 Flash Lite (2.5 Flash)       gemini-2.5-flash
 ```
 
-### 8. 图标
+### 9. 图标
 
 magpie 的 icon 字段只收 `https://` 或 `data:image`，写 `"antigravity-color"` 这种名字会被
 `iconOf()` 丢弃。所以 `auth.icon` 给的是 `assets/antigravity.svg` 的 data URI。
@@ -327,6 +375,7 @@ agy-app/
 └─ tools/
    ├─ smoke.mjs     端到端自检
    ├─ effort.mjs    等级路由断言
+   ├─ thinking.mjs  思考过程断言（两面 × 流式/非流式）
    └─ quota.mjs     额度窗口预览
 ```
 
@@ -337,6 +386,7 @@ agy-app/
 * 只有 App 已安装且已登录时可用，没有回退到别的通道。
 * `media` 不能与 `messages` 同发：带图的一轮降级为单条 `prompt` + `media`（角色写在文本里）。
 * 流式不给 usage；只有一次性调用（`GetModelResponse`）有真实 token 数。
+* 思考过程是否出现由模型决定：`thinkingTokens` 有值而文本为空是正常情况，插件不补写。
 * `tools` 靠提示层模拟，模型不一定听格式（会直接回散文），这是模拟方案的天花板。
 * App 不暴露订阅到期日，`until` 用的是 7 天额度窗口的 reset。
 * 与 Google 账号相关的一切风险与 App 直连相同：账号看到的请求就是 App 的请求。

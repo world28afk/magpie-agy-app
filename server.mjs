@@ -232,6 +232,9 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
     void entry
     void level
     await ensure()
+    log(
+      `agy-app: turn model=${wanted} effort=${JSON.stringify(effort || "")} level=${level || "-"} → ${model} (thinkingLevel ${thinkingLevel}) stream=${body.stream === true} kind=${kind}`,
+    )
 
     const wantStream = kind === "anthropic" ? body.stream === true : body.stream === true
     const id = kind === "anthropic" ? `msg_${randomUUID().replace(/-/g, "")}` : `chatcmpl-${randomUUID().replace(/-/g, "")}`
@@ -244,9 +247,14 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       const usage = out?.usage || {}
       const inputTokens = Number(usage.inputTokens) || estimateTokens(JSON.stringify(request))
       const outputTokens = Number(usage.responseOutputTokens || usage.outputTokens) || estimateTokens(text)
+      const thinking = typeof out?.thinking === "string" ? out.thinking : ""
+      const reasoningTokens = Number(usage.thinkingOutputTokens) || (thinking ? estimateTokens(thinking) : 0)
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" })
       if (kind === "anthropic") {
         const content = []
+        // the reasoning comes first, as its own block; its signature is what the
+        // App's own responses carry so a client can hand it back unchanged
+        if (thinking) content.push({ type: "thinking", thinking, signature: typeof out?.thinkingSignature === "string" ? out.thinkingSignature : "" })
         if (rest) content.push({ type: "text", text: rest })
         for (const c of calls) content.push({ type: "tool_use", id: c.id, name: c.name, input: c.arguments })
         if (!content.length) content.push({ type: "text", text: "" })
@@ -259,7 +267,13 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
             content,
             stop_reason: calls.length ? "tool_use" : "end_turn",
             stop_sequence: null,
-            usage: { input_tokens: inputTokens, output_tokens: outputTokens, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+            usage: {
+              input_tokens: inputTokens,
+              output_tokens: outputTokens,
+              ...(reasoningTokens ? { reasoning_tokens: reasoningTokens } : {}),
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
             magpie_usage_state: "reported",
           }),
         )
@@ -276,6 +290,7 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
                 message: {
                   role: "assistant",
                   content: rest || null,
+                  ...(thinking ? { reasoning_content: thinking } : {}),
                   ...(calls.length
                     ? { tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: JSON.stringify(c.arguments) } })) }
                     : {}),
@@ -287,6 +302,7 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
               prompt_tokens: inputTokens,
               completion_tokens: outputTokens,
               total_tokens: inputTokens + outputTokens,
+              ...(reasoningTokens ? { completion_tokens_details: { reasoning_tokens: reasoningTokens } } : {}),
               prompt_tokens_details: { cached_tokens: 0 },
             },
           }),
@@ -307,12 +323,30 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
     }
     let text = ""
     let thinking = ""
+    // Anthropic's stream is a list of indexed content blocks: reasoning comes as
+    // a "thinking" block before the answer's "text" block, and a tool call is one
+    // more block after it. OpenAI's stream takes both as deltas of one message
+    // ("reasoning_content" then "content"), so only the Anthropic face needs the
+    // block bookkeeping.
+    let blockIndex = -1
+    let openBlock = ""
+    const openAnthropicBlock = (type) => {
+      if (openBlock === type) return false
+      if (openBlock) send("content_block_stop", { type: "content_block_stop", index: blockIndex })
+      blockIndex++
+      openBlock = type
+      send("content_block_start", {
+        type: "content_block_start",
+        index: blockIndex,
+        content_block: type === "thinking" ? { type: "thinking", thinking: "", signature: "" } : { type: "text", text: "" },
+      })
+      return true
+    }
     if (kind === "anthropic") {
       send("message_start", {
         type: "message_start",
         message: { id, type: "message", role: "assistant", model: wanted, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: estimateTokens(JSON.stringify(request)), output_tokens: 0 } },
       })
-      send("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })
     } else {
       send(null, { id, object: "chat.completion.chunk", created, model: wanted, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] })
     }
@@ -322,12 +356,21 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       for await (const msg of stream(ls.base, ls.csrf, "StreamModelResponse", request)) {
         if (msg.deltaThinking) {
           thinking += msg.deltaThinking
-          if (kind === "openai") send(null, { id, object: "chat.completion.chunk", created, model: wanted, choices: [{ index: 0, delta: { reasoning_content: msg.deltaThinking }, finish_reason: null }] })
+          if (kind === "anthropic") {
+            openAnthropicBlock("thinking")
+            send("content_block_delta", { type: "content_block_delta", index: blockIndex, delta: { type: "thinking_delta", thinking: msg.deltaThinking } })
+          } else {
+            send(null, { id, object: "chat.completion.chunk", created, model: wanted, choices: [{ index: 0, delta: { reasoning_content: msg.deltaThinking }, finish_reason: null }] })
+          }
         }
         if (msg.deltaText) {
           text += msg.deltaText
-          if (kind === "anthropic") send("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: msg.deltaText } })
-          else send(null, { id, object: "chat.completion.chunk", created, model: wanted, choices: [{ index: 0, delta: { content: msg.deltaText }, finish_reason: null }] })
+          if (kind === "anthropic") {
+            openAnthropicBlock("text")
+            send("content_block_delta", { type: "content_block_delta", index: blockIndex, delta: { type: "text_delta", text: msg.deltaText } })
+          } else {
+            send(null, { id, object: "chat.completion.chunk", created, model: wanted, choices: [{ index: 0, delta: { content: msg.deltaText }, finish_reason: null }] })
+          }
         }
         if (msg.stopReason) stopReason = msg.stopReason
       }
@@ -342,8 +385,11 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
     const emulated = body.tools?.length ? extractToolCalls(text) : { calls: [], rest: text }
     const latency = Date.now() - started
     if (kind === "anthropic") {
-      send("content_block_stop", { type: "content_block_stop", index: 0 })
-      let index = 1
+      // an answer that never streamed text still gets an (empty) text block, so
+      // the message ends the way a client expects
+      if (!openBlock) openAnthropicBlock("text")
+      if (openBlock) send("content_block_stop", { type: "content_block_stop", index: blockIndex })
+      let index = blockIndex + 1
       for (const call of emulated.calls) {
         send("content_block_start", { type: "content_block_start", index, content_block: { type: "tool_use", id: call.id, name: call.name, input: {} } })
         send("content_block_delta", { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(call.arguments) } })
@@ -353,7 +399,7 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       send("message_delta", {
         type: "message_delta",
         delta: { stop_reason: emulated.calls.length ? "tool_use" : "end_turn", stop_sequence: null },
-        usage: { output_tokens: estimateTokens(text), cache_read_input_tokens: 0 },
+        usage: { output_tokens: estimateTokens(text), ...(thinking ? { reasoning_tokens: estimateTokens(thinking) } : {}), cache_read_input_tokens: 0 },
       })
       send("message_stop", { type: "message_stop" })
     } else {
