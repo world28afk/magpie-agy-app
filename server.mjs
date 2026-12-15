@@ -85,45 +85,86 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
       }
     }
 
-    // streaming: only what the filter lets through reaches the client. The
-    // filter looks for the protocol when the request offered tools
-    const filter = createStreamFilter({ enabled: ir.tools.length > 0 })
-    let text = ""
-    let thinking = ""
-    // a turn that only calls tools must not leave stray whitespace in the
-    // client's transcript, so whitespace waits until text or the end arrives
-    let pendingSpace = ""
-    const deliver = async (chunk) => {
-      if (!chunk) return
-      if (!chunk.trim()) {
-        pendingSpace += chunk
-        return
+    // streaming: what the filter lets through reaches the client, and nothing
+    // else does. One pass is a plain turn; a pass that ends with neither text
+    // nor a call is retried once, and then reported as an error — an empty 200
+    // is what makes a client look dead and keep asking.
+    const once = async () => {
+      const filter = createStreamFilter({ enabled: ir.tools.length > 0 })
+      let text = ""
+      let thinking = ""
+      // a turn that only calls tools must not leave stray whitespace in the
+      // client's transcript, so whitespace waits until text or the end arrives
+      let pendingSpace = ""
+      const deliver = async (chunk) => {
+        if (!chunk) return
+        if (!chunk.trim()) {
+          pendingSpace += chunk
+          return
+        }
+        const out = pendingSpace + chunk
+        pendingSpace = ""
+        text += out
+        await ctx.onText(out)
       }
-      const out = pendingSpace + chunk
-      pendingSpace = ""
-      text += out
-      await ctx.onText(out)
-    }
-    for await (const msg of stream(ls.base, ls.csrf, "StreamModelResponse", request, { signal: ctx.signal })) {
-      if (msg.deltaThinking) {
-        thinking += msg.deltaThinking
-        await ctx.onThinking(msg.deltaThinking)
+      let lastStop = ""
+      let seen = 0
+      for await (const msg of stream(ls.base, ls.csrf, "StreamModelResponse", request, { signal: ctx.signal })) {
+        if (msg.stopReason) lastStop = msg.stopReason
+        if (msg.deltaText) {
+          seen += msg.deltaText.length
+          const safe = filter.feed(msg.deltaText)
+          if (safe) await deliver(safe)
+        }
+        if (msg.deltaThinking) {
+          thinking += msg.deltaThinking
+          await ctx.onThinking(msg.deltaThinking)
+        }
       }
-      if (msg.deltaText) {
-        const safe = filter.feed(msg.deltaText)
-        if (safe) await deliver(safe)
+      const tail = filter.end()
+      if (tail) await deliver(tail)
+      if (!filter.calls.length && pendingSpace) {
+        text += pendingSpace
+        await ctx.onText(pendingSpace)
+        pendingSpace = ""
+      }
+      const empty = !text.trim() && !filter.calls.length
+      if (empty) {
+        log(
+          `agy-app: empty turn face=${face} model=${model} messages=${(request.messages || []).length} prompt=${request.prompt ? "yes" : "no"} tools=${ir.tools.length} stop=${lastStop || "(none)"} sawText=${seen} chars`,
+        )
+      }
+      return {
+        text,
+        calls: filter.calls,
+        thinking,
+        thinkingSignature: "",
+        usage: { input: estimateTokens(JSON.stringify(request)), output: estimateTokens(text), reasoning: estimateTokens(thinking) },
+        empty,
+        // no stop reason and nothing at all is the signature of a generation the
+        // service dropped (a safety filter), not of an unfinished turn
+        dropped: !lastStop && !seen,
       }
     }
-    const tail = filter.end()
-    if (tail) await deliver(tail)
-    if (!filter.calls.length && pendingSpace) {
-      text += pendingSpace
-      await ctx.onText(pendingSpace)
-      pendingSpace = ""
+
+    const reply = await once()
+    if (reply.empty) {
+      // measured: a turn the service drops comes back with a stop reason and not
+      // one byte of text, on every model of the account, after 40-90s. Asking
+      // again just repeats that wait, so it is reported once, plainly.
+      log(`agy-app: empty answer face=${face} model=${model} dropped=${reply.dropped}`)
+      throw Object.assign(
+        new Error(
+          "agy-app: Antigravity returned an empty answer for this turn. It produced no text and no tool call" +
+            " (the same request is dropped on every model of this account), which is what its silent content filter" +
+            " looks like from here. Rephrase, or send this turn to another provider.",
+        ),
+        { status: 502, code: "empty_answer" },
+      )
     }
-    const usage = { input: estimateTokens(JSON.stringify(request)), output: estimateTokens(text), reasoning: estimateTokens(thinking) }
-    return { text, calls: filter.calls, thinking, thinkingSignature: "", usage }
+    return reply
   }
+
 
   // ------------------------------------------------------------ faces
 
