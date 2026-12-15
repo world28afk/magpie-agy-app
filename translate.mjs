@@ -35,11 +35,16 @@ const RESULT_OPEN = "<tool_result"
 const FENCE_OPEN = "```tool_call"
 const FENCE_CLOSE = "```"
 
-// TOOL_PROTOCOL is what the model is told about calling tools. One block per
-// call, and a short reasoning block before it: the language server sends no
-// thought summary for a turn that only emits a call, so this is what a client
-// sees as the model's thinking while it works through a tool loop.
-export function toolProtocol(tools, toolChoice) {
+// toolProtocol is what the model is told about calling tools.
+//
+// forceThinking adds the <reasoning></reasoning> part. The language server sends
+// its own thought summary (deltaThinking / thinking), but a turn that only emits
+// a tool call almost never has one — the App's own client doesn't hit this
+// because it reads raw thinking from the agent stream (cortex plannerResponse),
+// which GetModelResponse/StreamModelResponse don't carry. Asking the model to
+// say what it is about to do, and splitting that out as thinking, is what makes
+// a tool loop show reasoning here. It costs tokens, hence off by default.
+export function toolProtocol(tools, toolChoice, forceThinking = false) {
   if (!tools.length) return ""
   const list = tools
     .map((t) => `- ${t.name}: ${t.description || "(no description)"}\n  JSON Schema: ${JSON.stringify(t.parameters || { type: "object", properties: {} })}`)
@@ -52,17 +57,26 @@ export function toolProtocol(tools, toolChoice) {
         : typeof toolChoice === "object"
           ? `Call the tool "${toolChoice.name}" this turn.`
           : "Call a tool only when it is needed."
+
+  const head = forceThinking
+    ? [
+        "When you use a tool, this turn has two parts and nothing else:",
+        "1. your reasoning for this step, wrapped in <reasoning></reasoning> (one or two sentences: what you are about to do and why)",
+        "2. one <tool_call></tool_call> block per call, each holding JSON:",
+      ]
+    : ["You can call the tools below. To call one, answer with one block per call and nothing else:", OPEN]
+
   return [
     "",
     "# Tools",
-    "When you use a tool, this turn has two parts and nothing else:",
-    "1. your reasoning for this step, wrapped in <reasoning></reasoning> (one or two sentences: what you are about to do and why)",
-    "2. one <tool_call></tool_call> block per call, each holding JSON:",
-    OPEN,
+    ...head,
+    ...(forceThinking ? [OPEN] : []),
     '{"name":"<tool name>","arguments":{<arguments as JSON>}}',
     CLOSE,
     rule,
-    "Do not put the blocks in Markdown fences, do not explain the call after the blocks, and never repeat a block from earlier in the conversation.",
+    forceThinking
+      ? "Do not put the blocks in Markdown fences, do not explain the call after the blocks, and never repeat a block from earlier in the conversation."
+      : "Do not write these blocks as Markdown fences, do not explain the call in the same turn, and never repeat a block from earlier in the conversation.",
     "",
     list,
     "",
@@ -242,8 +256,8 @@ export function fromGemini(body) {
 
 // renderForLs turns the IR into GetModelResponseRequest fields. `media` can't
 // travel with `messages`, so a conversation with images goes as one prompt.
-export function renderForLs(ir, { model, thinkingLevel, conversationId }) {
-  const system = [ir.system, toolProtocol(ir.tools, ir.toolChoice)].filter(Boolean).join("\n")
+export function renderForLs(ir, { model, thinkingLevel, conversationId, forceThinking = false }) {
+  const system = [ir.system, toolProtocol(ir.tools, ir.toolChoice, forceThinking)].filter(Boolean).join("\n")
   const intent = ir.toolChoice && ir.tools.length ? "tools" : "chat"
   const request = { model, thinkingLevel, conversationId }
   if (system.trim()) request.systemPrompt = system

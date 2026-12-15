@@ -32,7 +32,7 @@ import {
 
 const FACE = { openai: "openai", anthropic: "anthropic", gemini: "gemini" }
 
-export function createGateway({ ls, log = () => {}, getCatalog = () => null, onCatalog = () => {} }) {
+export function createGateway({ ls, log = () => {}, getCatalog = () => null, onCatalog = () => {}, forceThinking = () => false }) {
   let catalog = null
 
   async function ensure() {
@@ -63,7 +63,7 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
     const effort = ctx.effort
     const { entry, level, model, thinkingLevel } = resolveModel(list(), wanted.replace(/^agy-app\//, ""), effort)
     const conversationId = conversationOf(ctx.headers, ir)
-    const { request, intent } = renderForLs(ir, { model, thinkingLevel, conversationId })
+    const { request, intent } = renderForLs(ir, { model, thinkingLevel, conversationId, forceThinking: forceThinking() })
     void entry
     log(
       `agy-app: turn ${face} model=${wanted} effort=${JSON.stringify(effort || "")} level=${level || "-"} → ${model} (thinkingLevel ${thinkingLevel}) tools=${ir.tools.length} intent=${intent} stream=${ctx.streamed}`,

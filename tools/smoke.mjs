@@ -26,7 +26,7 @@ async function main() {
   const catalog = await fetchCatalog(ls)
   console.log(`models          : ${catalog ? catalog.length : 0}`)
   const pick = resolveModel(catalog, "gemini-4-hydrogen", "medium")
-  console.log(`resolved        : ${pick.entry.id} -> ${pick.entry.model} thinking=${pick.thinkingLevel}`)
+  console.log(`resolved        : ${pick.entry.id} -> ${pick.model} thinking=${pick.thinkingLevel}`)
 
   const server = createGateway({ ls, log, onCatalog: () => {} })
   await new Promise((r) => server.listen(0, "127.0.0.1", r))
@@ -115,4 +115,5 @@ main().catch((err) => {
   console.error(`SMOKE FAILED: ${err.message}`)
   process.exit(1)
 })
+
 

@@ -123,17 +123,59 @@ try3 thinking=282  thinkTok=327
 所以「看不到思考」先确认两件事：是不是问了个不用想的问题；以及模型这次的 `thinkingTokens`
 是否为 0。
 
-**带工具的那一轮**另有一段专门的处理：只输出一个工具调用时，服务端几乎不写思考摘要
-（实测 12 次采样里只有 2 次有）。所以工具协议要求模型先写一段 `<reasoning>…</reasoning>`，
-插件把它拆出来当思考流发给客户端，再把 `<tool_call>` 变成真正的工具调用：
+**带工具的那一轮**：服务端几乎不写思考摘要（12 次采样里只有 2 次有）。这不是我们没转发 ——
+是它这一轮真的只回了一个工具调用。Antigravity 自己的客户端不会遇到这个问题，因为它读的是
+Agent 流的原始思考（见下节「App 怎么处理思考链」）。
+
+插件为此给了一个开关（**默认关闭**）：`force_thinking`。
+
+| | 开关关（默认） | 开关开 |
+| --- | --- | --- |
+| 工具协议 | 只要求 `<tool_call>` 块 | 先要求一段 `<reasoning>…</reasoning>`，再给块 |
+| 工具轮的思考 | 服务端摘要（常常没有） | 服务端摘要 + 模型的这段说明 |
+| token | 最省 | 每次调用多几十到几百 token，**额度消耗更快** |
+
+开法（Providers 页的插件选项里也有这一项）：
+
+```powershell
+magpie plugin options agy-app '{"force_thinking":true}'
+magpie plugin update          # 让插件宿主重新加载
+# 或设 AGY_APP_FORCE_THINKING=1（要在启动 magpie 前设）
+```
+
+开关状态在下一轮就读到，日志里会有一行：
 
 ```
-<reasoning>先读 a.txt，看它有没有 ZEPHYR</reasoning>
-<tool_call>{"name":"read","arguments":{"path":"a.txt"}}</tool_call>
+agy-app: force_thinking on (magpie option)
 ```
 
-客户端看到的是「思考：先读 a.txt…」+ 一个 read 调用，而不是空白的思考区。
-服务端自己的 `deltaThinking` 和这段 reasoning 会合并，都在回答之前发出。
+开启后同一轮看起来是这样：
+
+```
+<reasoning>I will call the read tool to read the contents of C:\tmp\a.txt as requested.</reasoning>
+<tool_call>{"name":"read","arguments":{"path":"C:\\tmp\\a.txt"}}</tool_call>
+```
+
+插件把 `<reasoning>` 拆成思考流、`<tool_call>` 变成调用，正文里一个协议字符都不会留。
+
+### App 怎么处理思考链（逆向）
+
+Antigravity 客户端本身**有**完整思考链，只是走的不是我们用的那条 RPC：
+
+| 证据 | 位置 |
+| --- | --- |
+| 界面渲染 `plannerResponse.thinking` / `rawThinking` / `thinkingDuration`，标题写作 “Thought for Ns” | `resources/app.asar` 解出的 `ui_main.js`（`thinkingDuration`、`rawThinking` 处） |
+| `CortexStepPlannerResponse` 有 `raw_thinking` / `thinking_duration` 字段；模型能力里有 `supports_raw_thinking` | `language_server.exe` 字符串 |
+| 另一条 RPC：`exa.api_server_pb.GetChatMessageRequest/Response`，响应带 `DeltaRawThinking`，请求侧 `ChatMessagePrompt.RawThinking` | 同上 |
+| 我们用的 `GetModelResponse` / `StreamModelResponse` 只有 `thinking`（摘要）+ `thinkingSignature`，**没有** rawThinking | 实测字段表 |
+
+也就是说：
+
+* 普通回答：`StreamModelResponse` 会流 `deltaThinking`（模型写摘要时才有）。
+* 工具轮：App 走 `StartCascade` → `SendUserCascadeMessage` → `StreamCascadeReactiveUpdates`，
+  plannerResponse 里带着 `rawThinking` 与 `thinkingDuration`，所以界面永远能画出 “Thought for 7s”。
+* 我们这条简单通道拿不到 rawThinking —— 这是 `force_thinking` 存在的理由，也是它的代价
+  （用请求侧的一段文字模拟那段思考）。
 
 ### 思考等级的真实取值
 
@@ -203,6 +245,7 @@ magpie quota refresh agy-app --json
 | `AGY_APP_PORT` | `0`（随机） | 本地网关端口 |
 | `AGY_APP_GEMINI_DIR` | `~/.gemini` | 传 `--gemini_dir` |
 | `AGY_APP_STATE_DIR` | `~/.cache/magpie-agy-app` | 单实例锁文件目录 |
+| `AGY_APP_FORCE_THINKING` | 关 | 等同插件选项 `force_thinking`：工具调用前强制一段思考（多花 token） |
 
 ### 9. 自检
 
@@ -211,7 +254,8 @@ node tools\smoke.mjs    # 起 LS → 列模型 → OpenAI 流 → Anthropic 流 
 node tools\thinking.mjs # 17 项断言：思考在两面 × 流式/非流式 都到达，且顺序正确
 node tools\translate.mjs # 16 项断言：三面转译、工具调用、协议文本不泄漏、历史回放
 node tools\fences.mjs   # 普通 Markdown 代码块不被工具过滤器吃掉
-node tools\filter.mjs   # 16 项字数：reasoning / tool_call / 正文的分流与逐字符流
+node tools\filter.mjs   # 16 项断言：reasoning / tool_call / 正文的分流与逐字符流
+node tools\force-thinking.mjs # 开关开/关各跑一轮工具调用，断言只在开启时才有强制思考
 node tools\thinking-probe.mjs # 打表：各 thinkingLevel 与工具轮下的思考摘要情况
 node tools\effort.mjs   # 14 项断言：等级映射、默认 high、旧 id 后缀、无等级模型
 node tools\quota.mjs    # 带上 magpie 之前，先看窗口摊出来是什么样
