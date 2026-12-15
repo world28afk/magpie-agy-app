@@ -41,7 +41,7 @@ Test-Path "$env:LOCALAPPDATA\Programs\antigravity\resources\bin\language_server.
 
 ```powershell
 # 从本地目录装（开发中）
-magpie plugin add D:\Tools\magpie\plugins-src\agy-app
+magpie plugin add D:\magpie\plugins-src\agy-app
 
 # 或从 GitHub 装
 magpie plugin add github:world28afk/magpie-agy-app
@@ -445,3 +445,4 @@ agy-app/
 ## 许可
 
 MIT。协议细节来自本机 Antigravity App 的静态分析与运行时探测，未包含其任何代码或数据。
+
