@@ -1,471 +1,389 @@
 # @world28afk/agy-app
 
-`@world28afk/agy-app` 是 Magpie 的模型提供方插件。它通过 **Antigravity App 的语言服务器** 获取模型、发送对话、转发工具调用并显示账号额度。Magpie 中的提供方 ID 保持为 `agy-app`，已有路由和模型选择可以继续使用。
+`@world28afk/agy-app` 是 [Magpie](https://github.com/yetone/magpie) 的模型提供方插件。它直接启动并复用 **Antigravity App 官方的 language server**（`resources/bin/language_server.exe`），在本机提供 OpenAI / Anthropic / Gemini 三面 HTTP 网关，将请求转换为 Connect RPC 发往 Google，并从 App 自己的 RPC 读取实时模型目录与账号额度。
 
-`resources/bin/language_server.exe` 使用 App 的登录状态向 Google 发送请求。插件在本机将 OpenAI、Anthropic 和 Gemini 格式与 Connect RPC 相互转换。
+- **包名**：`@world28afk/agy-app`（Provider ID 保持为 `agy-app`）
+- **仓库**：`github:world28afk/magpie-agy-app`
+- **前置条件**：本机已安装 [Antigravity App](https://antigravity.google/download/)（已验证 `2.40.0`）并在 App 内完成一次 Google 登录
+- **不需要**：`agy` CLI、ACP、终端自动化或额外 OAuth 登录流程
+- **插件定位**：独立 Magpie provider 插件，不注册网关中间件
 
+```text
+客户端
+  │  OpenAI /v1/chat/completions | Anthropic /v1/messages | Gemini /v1beta/...
+  ▼
+Magpie 网关 (127.0.0.1:3425)
+  ▼
+agy-app 本地网关 (127.0.0.1:<ephemeral>)
+  │  Connect RPC + Connect-Protocol-Version: 1 + x-antigravity-csrf-token
+  ▼
+Antigravity language_server (App 官方二进制)
+  │  复用 App 的 OAuth 凭据、UA、installation_id 与重试逻辑
+  ▼
+daily-cloudcode-pa.googleapis.com
 ```
-客户端 ──► magpie 网关(127.0.0.1:3425) ──► 本插件本地网关(ephemeral)
-                                              │  Connect RPC + x-antigravity-csrf-token
-                                              ▼
-                                   resources/bin/language_server.exe   ← App 自己的二进制
-                                              │
-                                              ▼
-                              daily-cloudcode-pa.googleapis.com      ← App 自己的端点
-```
-
-* provider id：`agy-app`
-* 模型名：`agy-app/<model>`，例如 `agy-app/gemini-4-hydrogen`、`agy-app/claude-opus-5-5`
-* **必须先装 Antigravity App**：<https://antigravity.google/download/>（验证过 2.40.0），
-  并在 App 里用 Google 登录一次。本插件跑的就是它装出来的 `resources/bin/language_server.exe`，
-  没装 App 就没有可用的通道（不回退到任何别的通道）
-* 不需要：`agy` CLI、ACP、终端自动化
 
 ---
 
-## 一、使用方式
+## 一、适用平台
 
-### 1. 安装 Antigravity App
+插件本身是纯 ES Module（零第三方运行时依赖），跨平台差异集中在 **Antigravity 安装路径查找** 和 **只读账号邮箱获取（`signin.mjs`）** 两处。
 
-<https://antigravity.google/download/> — 装完打开一次、用 Google 登录，然后关掉都行（本插件会自己
-起它的 language server，不需要 App 窗口开着）。
+| 平台 | `language_server` 查找路径 | 账号邮箱读取方式 | 状态 |
+| --- | --- | --- | --- |
+| **Windows** | `%LOCALAPPDATA%\Programs\antigravity`、`%LOCALAPPDATA%\Programs\Antigravity`、`%ProgramFiles%\Antigravity` 下的 `resources\bin\language_server.exe` | PowerShell 调用 `advapi32.dll` `CredReadW` 只读读取凭据管理器中的 `gemini:antigravity` | **已完整验证** |
+| **macOS** | `/Applications/Antigravity.app/Contents/resources/bin/language_server` | `/usr/bin/security find-generic-password -s gemini -a antigravity -w` | 已实现，未在本机实测 |
+| **Linux** | `/opt/Antigravity/resources/bin/language_server`、`/usr/share/antigravity/resources/bin/language_server` | 读取 `~/.gemini/antigravity-cli/antigravity-oauth-token` | 已实现，未在本机实测 |
+
+说明：
+
+- 任意平台均可通过 `AGY_APP_LS_PATH` 显式指定可执行文件路径，绕过默认目录扫描。
+- `signin.mjs` **只读** `id_token_email` 与过期时间用于在 Magpie Providers 页展示账号名；插件不保存、不写入、不刷新、不转发 Google OAuth 令牌，实际鉴权与续期完全由 `language_server` 自身完成。
+- 进程回收在 Windows 上通过 `taskkill /T /F /PID <pid>` 清理子进程树；macOS / Linux 使用 `SIGKILL`。
+- 宿主环境要求：`magpie >= 0.1.4246`（见 `package.json` 的 `engines.magpie`）。
+
+---
+
+## 二、使用方法
+
+### 1. 安装并登录 Antigravity App
+
+下载并安装 [Antigravity App](https://antigravity.google/download/)，打开后用 Google 账号登录一次。登录后可关闭 App 窗口，插件会按需自行拉起它的 `language_server`。
+
+Windows 检查二进制是否存在：
 
 ```powershell
-# 装好后应存在这个文件，插件就是跑它
 Test-Path "$env:LOCALAPPDATA\Programs\antigravity\resources\bin\language_server.exe"
 ```
 
-### 2. 装插件
+### 2. 安装插件
 
 ```powershell
 # 从 GitHub 安装
 magpie plugin add github:world28afk/magpie-agy-app
 
-# 或在本地源码目录中安装
+# 或在本地源码目录安装
 magpie plugin add .
 ```
 
-运行 `magpie plugin list`，确认列表中有 `agy-app (Antigravity App (local), …)`。模型数量随账号和服务端发布情况变化。
-
-### 3. 登录
+确认加载成功：
 
 ```powershell
-magpie plugin login agy-app
-# 选「Use this computer's Antigravity sign-in」——没有任何要输入的东西
+magpie plugin list
 ```
 
-这一步不产生新的 Google 授权：它只是确认 App 的登录可用（`GetAuthStatus` → `hasValidAuth`），
-并把系统凭据管理器里 `gemini:antigravity` 的 `id_token_email` 读出来当账号名。
-**插件不保存、不转发、不刷新 Google 令牌**，令牌始终由 language server 自己读写。
+列表中出现 `agy-app (Antigravity App (local), … models)` 即表示生效。模型数量随账号权限与服务端发布实时变化。
 
-App 没登录时 authorize 会失败并提示先去 App 里用 Google 登录。
-
-也可以直接敲：
+### 3. 绑定登录态
 
 ```powershell
+# 交互式：选择「Use this computer's Antigravity sign-in」
+magpie plugin login agy-app
+
+# 或非交互式
 "y`n1`n" | magpie plugin login agy-app --no-open
 ```
 
-### 4. 用模型
+该步骤不创建新授权，只执行两件事：
 
-在 Magpie 的 Providers 页选择 `agy-app/<model>`，也可以将以下模型 ID 写入路由组。
+1. 调用 `GetAuthStatus` 确认 `hasValidAuth === true` 或 `hasAuthToken === true`。
+2. 只读读取系统凭据中的 `id_token_email`，作为 Magpie Providers 页的账号标识（`accountId` / `metadata.email`）。
 
-```
+### 4. 调用模型与思考等级
+
+在 Magpie Providers 页选中或写入路由组：
+
+```text
 agy-app/gemini-4-hydrogen
+agy-app/gemini-4-neon
 agy-app/claude-opus-5-5
 ```
 
-同一模型的思考等级合并为 variants，与 App 的模型选择器一致。
+服务端按思考等级返回多个 ID（如 `-low` / `-medium` / `-high` / `-xhigh`），插件启动后会按基础 ID 合并为单个模型 + `variants`：
 
-```
-agy-app/gemini-4-hydrogen      variants: low / medium / high / xhigh
-agy-app/claude-opus-5-5        variants: low / medium / high
-```
-
-等级的来源按优先级：
-
-| 来源 | 说明 |
-| --- | --- |
-| `x-magpie-effort` 请求头 | Magpie 路由/会话里的 effort |
-| `reasoning_effort` | OpenAI 风格 |
-| `thinking.budget_tokens` | Anthropic 风格，<2k low、<8k medium、<24k high，再多 xhigh |
-| id 后缀 | `agy-app/gemini-4-hydrogen-xhigh` 这类旧写法仍然可用 |
-
-都没说时用 `high`（Antigravity 自己的默认）；模型没有这一档时取最接近的。
-
-### 5. 思考（只在服务端给的时候转发）
-
-不做任何思考链的模拟：`StreamModelResponse` 的 `deltaThinking`、`GetModelResponse` 的 `thinking`
-有就原样转成 `reasoning_content` / `thinking` 块，没有就不给。
-
-实测（含逆向，证据在「原理」一节）：Antigravity 官方客户端在这台机器上同样看不到思考内容 ——
-Agent 流的 `plannerResponse` 只给 `thinkingSignature`，没有 `thinking` / `rawThinking` /
-`thinkingDuration`，看起来是官方的防蒸馏处理。所以本插件不追求“补出”思考。
-### 6. 直接用本地网关
-
-插件启动后也可以直接访问其本地 HTTP 网关。
-
-```powershell
-# 端口：AGY_APP_PORT，默认 0（随机），启动日志里有
-curl http://127.0.0.1:<port>/v1/models
-curl http://127.0.0.1:<port>/v1/chat/completions -H "Content-Type: application/json" `
-  -d '{"model":"gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hi"}]}'
-curl http://127.0.0.1:<port>/v1/messages -H "Content-Type: application/json" `
-  -d '{"model":"gemini-4-hydrogen","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
+```text
+agy-app/gemini-4-hydrogen   variants: low / medium / high / xhigh
+agy-app/claude-opus-5-5     variants: low / medium / high
 ```
 
-| 路由 | 说明 |
-| --- | --- |
-| `GET /` `GET /health` | 状态：LS 是否在跑、端口、ideVersion、模型数 |
-| `GET /v1/models` | 合并后的模型表（含 variants） |
-| `POST /v1/chat/completions` | OpenAI 兼容，支持 `stream`、`tools`、`reasoning_effort` |
-| `POST /v1/messages` | Anthropic 兼容，支持 `stream`、`tools`、`system`、图片 |
-| `POST /v1/messages/count_tokens` | 估算（LS 无 tokenizer 端点） |
-| `POST /v1beta/models/{model}:generateContent` | Gemini 兼容，含 `streamGenerateContent` |
+思考等级解析优先级：
 
-### 7. 额度
+| 优先级 | 来源 | 映射规则 |
+| --- | --- | --- |
+| 1 | `x-magpie-effort` 请求头 | Magpie 路由 / 会话传入的等级 |
+| 2 | `reasoning_effort` / `reasoning.effort` / `thinking_level` / `thinkingLevel` | OpenAI 及通用请求体字段 |
+| 3 | `thinking.budget_tokens` | Anthropic 风格：`<=2048`→`low`，`<=8192`→`medium`，`<=24576`→`high`，其余→`xhigh` |
+| 4 | 模型 ID 后缀 | 兼容旧写法，例如 `agy-app/gemini-4-hydrogen-xhigh` |
+| 5 | 默认值 | 若模型有 `high` 选 `high`，否则取最高可用档位 |
 
-Providers 页直接读 App 用量面板所用的那个 RPC：
-
-```
-plan  = "Google AI Pro"                              ← 标题只显示套餐名
-until = "2026-12-21T03:12:34Z"                       ← 额度页的有效期字段
-windows:
-  Gemini         · 5 hours  / 7 days                  ← 一个池一行，两个窗口都在行内
-  Claude & GPT   · 5 hours  / 7 days
-```
-
-* 池级窗口带 `pool`、不带 `family`，magpie 就把它们画在模型行之上、替掉模型行
-  （它内置 Antigravity provider 的做法）；模型行仍然发（带 `pool`+`family`），供路由对齐。
-* `plan` 只放套餐名；日期走 `until`，只出现在额度页。
-* `until` 取所有 7 天窗口里最晚的 `resetTime` —— App 不暴露订阅到期日。
-* `usageCmdOnly: true`：magpie 自己每 10 分钟那次自动读，LS 没在跑时直接 `{ notRead: true }`，
-  不会为读额度去拉进程；手点 Refresh / `magpie quota refresh agy-app` 才会启动。
+### 5. 查看与刷新额度
 
 ```powershell
 magpie quota agy-app --json
 magpie quota refresh agy-app --json
 ```
 
-### 8. 环境变量
+- 额度数据来自 App 用量面板同款 RPC：`RetrieveUserQuotaSummary`（窗口）+ `GetUserStatus`（套餐名与邮箱）。
+- 按池输出两类窗口（`Gemini` 与 `Claude & GPT`），每个池包含 `5 hours` 与 `7 days`；`until` 取所有 `weekly` 窗口中最晚的 `resetTime`。
+- 池级窗口只带 `pool`、不带 `family`，Magpie 会将它们绘制在模型行之上并替代模型行显示；带 `pool` + `family` 的模型级窗口仍同步上报，用于路由对齐。
+- 插件声明 `usageCmdOnly: true`：Magpie 每 10 分钟的自动读取在 LS 未运行时直接返回 `{ notRead: true }`，不会为了查额度额外拉起进程；只有手动刷新或执行 `magpie quota refresh` 才会启动 LS。
 
-| 变量 | 默认 | 作用 |
-| --- | --- | --- |
-| `AGY_APP_LS_PATH` | App 安装目录 | 指定 `language_server` 可执行文件 |
-| `AGY_APP_IDE_VERSION` | 读 asar | 覆盖 `--override_ide_version` |
-| `AGY_APP_DATA_DIR` | `antigravity` | `--app_data_dir`（**必须是相对名**） |
-| `AGY_APP_PORT` | `0`（随机） | 本地网关端口 |
-| `AGY_APP_GEMINI_DIR` | `~/.gemini` | 传 `--gemini_dir` |
-| `AGY_APP_STATE_DIR` | `~/.cache/magpie-agy-app` | 单实例锁文件目录 |
+### 6. 直接访问本地 HTTP 网关
 
-### 9. 自检
+本地网关默认监听随机端口（`127.0.0.1:0`，可在 Magpie 日志的 `agy-app: gateway on http://127.0.0.1:<port>` 中查看），也可通过 `AGY_APP_PORT` 固定。
 
 ```powershell
-node tools\smoke.mjs    # 起 LS → 列模型 → OpenAI 流 → Anthropic 流 → 一次性(带 usage) → 工具 → 额度
-node tools\translate.mjs # 16 项断言：三面转译、工具调用、协议文本不泄漏、历史回放
-node tools\fences.mjs   # 普通 Markdown 代码块不被工具过滤器吃掉
-node tools\filter.mjs   # 工具协议分块、裸 JSON、漏开标签与超大参数
-node tools\tool-calls.mjs # 假 LS 回放截图里的漏标签长写入，校验三面工具调用
-node tools\effort.mjs   # 14 项断言：等级映射、默认 high、旧 id 后缀、无等级模型
-node tools\quota.mjs    # 带上 magpie 之前，先看窗口摊出来是什么样
+# 状态与模型列表
+curl http://127.0.0.1:<port>/health
+curl http://127.0.0.1:<port>/v1/models
+
+# OpenAI 流式
+curl http://127.0.0.1:<port>/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -d '{"model":"gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+
+# Anthropic 一次性（含真实 usage）
+curl http://127.0.0.1:<port>/v1/messages `
+  -H "Content-Type: application/json" `
+  -d '{"model":"gemini-4-hydrogen","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-`smoke.mjs` 全绿时输出 `SMOKE OK`。
+| 路由 | 兼容方言 | 说明 |
+| --- | --- | --- |
+| `GET /`、`GET /health` | — | 返回 `languageServer`、`port`、`ideVersion`、模型数 |
+| `GET /v1/models`、`GET /models` | OpenAI | 返回实时合并后的模型表与 `reasoning_levels` |
+| `POST /v1/chat/completions`、`POST /chat/completions` | OpenAI | 支持 `stream`、`tools`、`reasoning_effort`、图片 |
+| `POST /v1/messages`、`POST /messages` | Anthropic | 支持 `stream`、`tools`、`system`、图片 |
+| `POST /v1/messages/count_tokens` | Anthropic | 本地字符估算（LS 无 tokenizer 端点） |
+| `POST /v1beta/models/{model}:generateContent` | Gemini | 一次性生成（含 `usageMetadata`） |
+| `POST /v1beta/models/{model}:streamGenerateContent` | Gemini | 流式生成 |
+| `POST /v1beta/models/generateContent:countTokens` | Gemini | 本地字符估算 |
+
+### 7. 环境变量
+
+以下为代码实际读取的全部环境变量：
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `AGY_APP_LS_PATH` | 自动探测安装目录 | 显式指定 `language_server` 可执行文件路径 |
+| `AGY_APP_IDE_VERSION` | 从 `resources/app.asar` 读取（兜底 `2.40.0`） | 覆盖 `--override_ide_version` |
+| `AGY_APP_DATA_DIR` | `antigravity` | 覆盖 `--app_data_dir`（**必须为相对目录名**） |
+| `AGY_APP_PORT` | `0`（随机端口） | 固定本地 HTTP 网关端口 |
+| `AGY_APP_STATE_DIR` | `~/.cache/magpie-agy-app` | 单实例锁文件 `language-server.json` 目录 |
+
+### 8. 自检与回归脚本
+
+```powershell
+node tools\filter.mjs      # 工具协议分块、裸 JSON、漏开标签、超大参数与防误判断言
+node tools\tool-calls.mjs  # 假 LS 回放漏标签长写入，校验 OpenAI / Anthropic / Gemini 三面
+node tools\effort.mjs      # 14 项断言：等级映射、默认 high、旧后缀兼容、无等级模型
+node tools\fences.mjs      # 真实 LS：普通 Markdown 代码块不被过滤器吞掉
+node tools\translate.mjs   # 真实 LS：三面转译、工具调用、无协议泄漏、历史回放、usage
+node tools\quota.mjs       # 真实 LS：预览账号名、额度窗口与重置时间
+node tools\smoke.mjs       # 真实 LS 端到端冒烟（全部通过输出 SMOKE OK）
+```
+
+前三个脚本离线运行，后四个会启动或附着到本机 `language_server`。
 
 ---
 
-## 二、原理
+## 三、项目原理
 
-### 1. 身份：直接跑 App 的二进制，用 App 的 flag
+### 1. 上游身份复用：直接驱动官方二进制与启动参数
 
-`resources/app.asar` 解出来的 `dist/lsDefaults.js` + `dist/languageServer.js` 给出 App 启动
-language server 的完整命令行，插件逐字照搬：
+插件不重新实现 Google 上游协议，而是按照 Antigravity App `resources/app.asar` 中 `dist/lsDefaults.js` 与 `dist/languageServer.js` 的原始参数拉起官方 `language_server`：
 
-```
+```text
 --standalone
 --override_ide_name        antigravity
 --subclient_type           hub
---override_ide_version     2.40.0          ← 运行时从 app.asar 的 package.json 读
+--override_ide_version     <运行时读取 app.asar 的 package.json，兜底 2.40.0>
 --override_user_agent_name antigravity
---https_server_port        <free>
---http_server_port         <free>
---csrf_token               <32 hex>        ← 同时经 ANTIGRAVITY_SERVER_CSRF_TOKEN 交付
---app_data_dir             antigravity     ← 相对名，落在 ~/.gemini/antigravity
+--https_server_port        0
+--http_server_port         0
+--csrf_token               <32 hex>      （同时写入 ANTIGRAVITY_SERVER_CSRF_TOKEN）
+--app_data_dir             antigravity   （相对名；传绝对路径会直接退出）
 --api_server_url           https://generativelanguage.googleapis.com
 --cloud_code_endpoint      https://daily-cloudcode-pa.googleapis.com
 --enable_sidecars
 ```
 
-由此上游看到的每一项都是 App 自己的：User-Agent、ide_name/subclient_type、版本、
-installation UUID（`~/.gemini/antigravity/installation_id`，与 App 同一个）、project id、
-OAuth 令牌与其续期、429/503 的重试退避。插件不碰这些。
+上游看到的 User-Agent、IDE 版本、`subclient_type`、`installation_id`（与 App 共享 `~/.gemini/antigravity/installation_id`）、OAuth 令牌续期以及内部退避策略均由 App 二进制自身产生。
 
-> 坑：`--app_data_dir` 传绝对路径会直接
-> `main.go:374 Language server failed - must not be absolute` 退出。
+> 注意：`--app_data_dir` 传入绝对路径时，`language_server` 会报错 `main.go:374 Language server failed - must not be absolute` 并直接退出。
 
-### 2. 协议：Connect RPC，不是 REST
+### 2. 本地传输协议：Connect RPC
 
-方法都在 `exa.language_server_pb.LanguageServerService/*` 下，两种形态：
+所有调用统一走 `exa.language_server_pb.LanguageServerService/<Method>`，携带请求头 `Connect-Protocol-Version: 1` 与 `x-antigravity-csrf-token`（二进制 `interceptor.extractCSRFToken` 同时接受 `x-codeium-csrf-token`）。
 
-| 调用 | Content-Type | 用途 |
+| RPC 方法 | Content-Type | 用途 |
 | --- | --- | --- |
-| `POST .../StreamModelResponse` | `application/connect+json` | 流式生成（5 字节 envelope） |
-| `POST .../GetModelResponse` | `application/json` | 一次性生成，**只有它返回 usage** |
-| `POST .../GetAvailableModels` | json | 账号的模型表（含 thinkingLevel、quotaInfo） |
-| `POST .../RetrieveUserQuotaSummary` | json | 额度池与窗口（App 用量面板同款） |
-| `POST .../GetUserStatus` | json | `userTier`（套餐）、email |
-| `POST .../GetAuthStatus` | json | 登录是否有效 |
+| `StreamModelResponse` | `application/connect+json`（5 字节 envelope） | 流式生成，推送 `deltaText` / `deltaThinking` / `stopReason` |
+| `GetModelResponse` | `application/json` | 一次性生成，**唯一返回真实 `usage` 的接口** |
+| `GetAvailableModels` | `application/json` | 实时获取账号模型表、`thinkingLevel`、上下文/输出上限与 `apiProvider` |
+| `RetrieveUserQuotaSummary` | `application/json` | 额度池与窗口（`5h` / `weekly`、`remainingFraction`、`resetTime`） |
+| `GetUserStatus` | `application/json` | 套餐信息 `userTier` 与账号 `email` |
+| `GetAuthStatus` | `application/json` | 登录态校验与健康探活 |
 
-每个请求都必须带 `Connect-Protocol-Version: 1` 和 CSRF 头 `x-antigravity-csrf-token`
-（二进制里 `interceptor.extractCSRFToken` 也接受 `x-codeium-csrf-token`）。
+核心请求字段：
 
-### 3. 请求字段（靠 protojson 的报错 oracle 逐个确认）
+- `model`：`MODEL_PLACEHOLDER_*`（或 `MODEL_GOOGLE_GEMINI_*`）
+- `thinkingLevel`：`1`（low）、`2`（medium）、`3`（high）、`5`（xhigh / max）；服务端广告值 `100` 实际发送会被拒绝，`models.mjs` 会自动映射为 `5`
+- `prompt` / `messages[]` / `media[]`：`media` 与 `messages` 互斥；带图请求自动降级为单条 `prompt` + `media` 并在文本中标注 `User:` / `Assistant:` 角色
+- `conversationId`：用于 Google 隐式前缀缓存作用域
+- `tools` / `tool_choice`：上游明确拒绝（`tools and tool_choice are not supported by StreamModelResponse`）
 
-```
-model            MODEL_PLACEHOLDER_*          prompt          单轮，与 messages/media 互斥
-messages[]       {role: GET_MODEL_RESPONSE_MESSAGE_ROLE_USER|_MODEL, text}
-media[]          {mimeType, inlineData}       systemPrompt    conversationId
-thinkingLevel    1=low 2=medium 3=high 100=xhigh
-tools            → 明确拒绝："tools and tool_choice are not supported by StreamModelResponse"
-```
+### 3. 三面转译与统一 IR
 
-响应：流式推 `{deltaText}` / `{deltaThinking}` / `{stopReason}`；一次性返回
-`{response, thinkingSignature, stopReason, usage, servedModel}`。
+参考 [QuantumNous/new-api](https://github.com/QuantumNous/new-api) 的分层结构，不维护协议两两互转矩阵，而是统一经过 `translate.mjs` 的中间表示：
 
-### 4. 缓存
-
-Google 的隐式缓存按**前缀**命中，所以插件保证前缀逐字节稳定：
-
-* 每轮把整段对话按原样带上，只追加；不重排、不改写、不折叠、不压缩；
-* `conversationId = sha256(system + 首条 user)`，同一段对话永远同一个值，换进程也不变
-  （客户端给了 `x-conversation-id` / `x-magpie-session` 时优先用它）；
-* 工具结果按 `TOOL RESULT (<id>)` 原位回填。
-
-这个接口不回传 `cached_tokens`，所以命中没有计数器可读，只能看首字延迟；`cache_read_input_tokens`
-恒为 0 是**上游不报**，不是没命中。
-
-### 5. 思考链：官方本身不给
-
-| 通道 | 是否带思考文本 |
-| --- | --- |
-| `StreamModelResponse` / `GetModelResponse`（本插件用） | 只有摘要 `thinking` / `deltaThinking`；`rawThinking` 试过 8 个开关字段都不存在 |
-| Agent 流 `StreamAgentStateUpdates`（App 用） | `plannerResponse` 只有 `thinkingSignature`（不透明），没有 `thinking` / `rawThinking` / `thinkingDuration` |
-| `exa.api_server_pb.ApiServerService/GetChatMessage` | 有 `DeltaRawThinking`，但不在本地端口上（属于 Google 侧 api_server） |
-
-`cortex.proto` 里 `CortexStepPlannerResponse` 定义了 `raw_thinking = 16` / `thinking_duration = 11`，
-客户端 UI 也确实按 `plannerResponse.rawThinking` 渲染，但实测该字段始终为空 —— 换成 M528(xhigh)、
-Claude Opus 5.5 High、加 `thinkingLevel: 5` 都一样。官方客户端因此同样只显示空白思考区，
-看起来是防蒸馏处理。插件只做透传，不补写。
-### 6. Agent 通道：能跑，但结构上接不了客户端的工具
-
-App 的 Agent 通道（cascade）已经完整驱动过：
-
-```
-StartCascade { source: "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT" }   → { cascadeId }
-SendUserCascadeMessage {
-  cascadeId,
-  items: [{ text: "…" }],
-  cascadeConfig: { plannerConfig: { requestedModel: { model: "MODEL_PLACEHOLDER_M525" } } },
-}
-StreamAgentStateUpdates { conversationId }   → update{mainTrajectoryUpdate{stepsUpdate{steps[]}}}
+```text
+OpenAI /v1/chat/completions          ─┐
+Anthropic /v1/messages               ─┼─► IR { system, messages[parts], tools, toolChoice } ─► LS 请求
+Gemini /v1beta/...:generateContent   ─┘                  ▲                                      │
+                                                         └──── { text, calls, thinking, usage } ◄┘
 ```
 
-步骤流是 `USER_INPUT` → `PLANNER_RESPONSE`；`plannerResponse.toolCalls` 里就是 Agent **自己**的工具调用。
+- IR 的 `part` 仅四种：`text`、`image`、`tool_call`、`tool_result`，相邻同角色消息自动合并。
+- 历史回放时，`tool_call` 渲染为 `<tool_call>{"name":…,"arguments":…}</tool_call>`，`tool_result` 渲染为 `<tool_result id="…">…</tool_result>`，与系统提示词中声明的协议完全一致。
 
-#### 为什么不能拿它做客户端的工具轮
+### 4. 工具调用协议与流式过滤（含漏标签长写入修复）
 
-| 尝试 | 结果 |
-| --- | --- |
-| 在 `items` 里塞工具结果（`toolResult` / `toolCall` / `functionResponse` / `step` / `content` / `args` / `id` … 共 17 个候选，用 protojson 类型报错逐个验） | **只有 `text` 是有效字段**，其余全被静默忽略 |
-| `SendActionToChatPanel` | `deprecated and unimplemented` |
-| `HandleCascadeUserInteraction { cascadeId, interaction }` | 只对**某个 step 上挂着的输入**生效：`input not registered for step 0`；它是问答/审批回执，不是工具结果 |
-| 整个服务里找 `SubmitToolResult` / `AppendStep` / `ResolveToolCall` 之类 | 没有；只有 `DeleteQueuedUserInputStep`、`RevertToCascadeStep`、`CallMcpAppTool` |
-| `StreamCascadeReactiveUpdates` | `reactive state is deprecated` |
+因为 `StreamModelResponse` 不支持原生 `tools` 字段，请求声明了工具时，插件会在 `systemPrompt` 中注入 `<tool_call>{...}</tool_call>` 文本协议，并在响应侧用 `createStreamFilter()` / `parseAssistantText()` 把协议文本还原为原生 `tool_calls` / `tool_use` / `functionCall`：
 
-结构上的原因：Agent 的工具由它自己执行（actuator、它自己的 MCP 配置），协议里**没有**「把工具结果写回某一步」
-的入口。也就是说 Agent 是“自己干活的助手”，不是“把工具调用交出去、等结果回来”的执行器 ——
-这跟 provider 的契约正好相反（客户端要在自己的权限和文件系统上执行工具）。
+1. **多种形态兼容**：识别标准 `<tool_call>…</tool_call>`、```` ```tool_call … ``` ```` 围栏，以及模型漏写开标签时位于回复开头的裸 JSON 对象/数组（包括连续多个调用与夹杂的 `</tool_call>` 闭合标签和空白）。
+2. **声明名白名单防误判**：传入本次请求声明的 `toolNames`，裸 JSON 只有工具名命中白名单时才作为调用消费；普通 JSON 回答、未知工具名和普通 Markdown 代码块原样透传。
+3. **字符串感知的增量括号扫描**：逐字符追踪引号与转义符，文件内容里的 `{`、`}`、`"` 不会提前闭合 JSON；只有整段对象/数组闭合且解析通过才会提交调用，否则原样放回正文。
+4. **大文件参数缓冲**：流式调用缓冲上限为 `8 * 1024 * 1024` 字符（`MAX_CALL_CHARS`），移除了旧版 16 KB 提前放行逻辑，避免长文件 `write` 调用在半途泄漏成正文。
+5. **纯工具轮空白抑制**：仅包含空白的文本块会暂存到 `pendingSpace`，若整轮最终只产生工具调用则丢弃，避免在客户端记录里产生多余空行。
+6. **不做未声明的过滤**：未声明 `tools` 时过滤器直接透传；历史 `<reasoning>` 文本协议已移除，思考内容仅透传上游原生 `deltaThinking` / `thinking`。
 
-#### 结论
+### 5. 模型发现、合并与重名消歧
 
-工具轮继续走文本协议：`<tool_call>` 块 → 真正的 `tool_calls`，客户端执行后以 `<tool_result id=…>` 回填，
-协议文本被流式过滤器挡在客户端之外（`tools/translate.mjs` 覆盖）。
-Agent 通道留给另一种产品形态：工具由 Agent 自己执行（需要把客户端的工具注册成 MCP 给它），
-那是另一套语义，不伪装成 provider 的工具调用。
-### 7. 转译层（参考 new-api 的结构）
+- 首次请求或 `provider.models` 调用 `GetAvailableModels` 获取实时目录；失败时回退到内置快照 `FALLBACK_RAW`（基于 Antigravity `2.40.0` 采集，28 条原始项合并为 16 个模型）。
+- 实时目录按 `-low|-medium|-high|-xhigh|-max` 合并为同一模型的 `variants`。
+- 单 ID 模型（如 `gemini-3-flash`）若带有效 `thinkingLevel`，则固定 placeholder 并通过请求体 `thinkingLevel` 切换档位。
+- 多个不同 ID 共享相同显示名时（如 `gemini-4-hydrogen` 与 `gemini-4-hydrogen-tiered`），按 ID 公共前缀提取差异段追加括注，避免 UI 重名。
 
-各式一端，中间一份 IR —— 跟 [QuantumNous/new-api](https://github.com/QuantumNous/new-api) 的做法一样，
-不做「每两种格式两两互转」：
+### 6. 前缀缓存与思考透传
 
-```
-OpenAI /v1/chat/completions  ─┐
-Anthropic /v1/messages       ─┼─►  IR { system, messages[parts], tools, toolChoice }  ─►  LS 请求
-Gemini /v1beta/…:generateContent ─┘        ▲                                          │
-                                          └──── 回复 { text, calls, thinking, usage } ◄─┘
-```
+- `conversationId` 优先取客户端请求头 `x-conversation-id` / `x-magpie-session` / `x-client-request-id`，否则计算 `sha256(system + "\0" + 首个 user 文本)` 前 24 位 hex，保证同一对话前缀稳定、跨宿主重启不变。
+- 上游接口不回传 `cached_tokens`，因此响应里的 `cache_read_input_tokens` / `cached_tokens` 固定为 `0`——这表示上游未上报计数，而非未命中缓存。
+- 思考链仅做透传：上游给 `deltaThinking` / `thinking` 就输出 `reasoning_content` / `thinking`；不伪造或补写思考内容。实测官方 App 客户端的 `StreamAgentStateUpdates` 在本机也只下发不透明的 `thinkingSignature`，无明文 `rawThinking`。
 
-`translate.mjs` 里的适配器：
+### 7. 为什么不走 Agent (cascade) 通道
 
-| | 入 | 出 |
-| --- | --- | --- |
-| OpenAI | `fromOpenAI`：text / image_url / tool_calls / role:tool | `openAIMessage` + `/v1/chat/completions` 流式 delta |
-| Anthropic | `fromAnthropic`：text / image / tool_use / tool_result / system | `anthropicContent` + `thinking`→`text`→`tool_use` 块 |
-| Gemini | `fromGemini`：text / inlineData / functionCall / functionResponse | `geminiParts`：text / functionCall |
+插件曾实测驱动 `StartCascade` → `SendUserCascadeMessage` → `StreamAgentStateUpdates`，但确认该通道无法承载外部客户端的工具循环：
 
-IR 的 part 只有 `text` / `image` / `tool_call` / `tool_result` 四种。历史回放时，
-`tool_call` 渲染成 `<tool_call>{"name":…,"arguments":…}</tool_call>`，`tool_result` 渲染成
-`<tool_result id="…">…</tool_result>`，和系统提示里声明的格式完全一致 —— 模型看到的是它自己写过的格式，
-不会再出现 `[earlier tool call]` 那种把历史摊平成正文的写法。
+- `items[]` 仅接受 `text` 字段，其余 17 个工具结果候选字段均被 protojson 忽略。
+- `SendActionToChatPanel` 返回 `deprecated and unimplemented`。
+- `HandleCascadeUserInteraction` 只用于审批/问答回执（返回 `input not registered for step 0`）。
+- 服务中不存在将外部工具结果写回指定步骤的 RPC。
 
-### 8. 工具调用：协议文本必须挡在流里
+因此 provider 工具轮继续走 `StreamModelResponse` / `GetModelResponse` + 文本协议过滤，保证工具始终由调用方在本地权限边界内执行。
 
-LS 没有原生工具（`StreamModelResponse` 明确回 `tools and tool_choice are not supported`），
-所以调用走一段文本协议，系统提示里声明：
+### 8. 逆向与字段确认方式（可复现）
 
-```
-<tool_call>{"name":"read","arguments":{"path":"…"}}</tool_call>
-```
-
-关键在 `createStreamFilter()`：模型是**边生成边把这些标签写出来**的，如果直接转发，
-客户端就会看到原始 JSON（这正是之前的 bug —— 截图里那些 `{"name":"read",…}` 气泡）。
-现在按字符流过滤：
-
-* 只在一个请求**声明了工具**时才启用；普通回答里的 `\`\`\`` 代码块原样通过；
-* 尾部若可能是开头（`<tool`、`\`\`\`tool_call` 的前缀）就暂留几字节，确定不是再放行；
-* `<reasoning>…</reasoning>` 里的内容走**思考流**（`reasoning_content` / `thinking` 块），不进正文；
-* 命中 `<tool_call>` 就吞到结尾，解出 `{name, arguments}` 变成 `tool_calls`；
-* 模型漏写开头的 `<tool_call>`、只输出 `{"name":"write",…}</tool_call>` 时，开头处的裸 JSON 也会被识别；声明了工具时只接受目录里的工具名，普通 JSON 问答和未知名字原样通过；
-* 裸 JSON 可以连续多个，中间的 `</tool_call>` 与空白会一并吞掉；JSON 字符串内部的括号和转义不会截断大段文件内容，显式标签内的调用也不再在 16 KB 处提前放行；
-* 解不出来（不是合法 JSON 或不是声明的工具）就**原样放回去**，而不是让它消失；
-* 一次请求多工具 → 多个块，逐个转成 tool_calls（OpenAI 带 `index`）。
-
-一次性回复走 `parseAssistantText()`：标签块、Markdown `\`\`\`tool_call` 围栏、开头处的裸 JSON 对象或数组
-（包括连续多个和漏开标签留下的 `</tool_call>`），都同样从正文里扣掉。
-
-`tools/translate.mjs` 有 16 项断言覆盖三面：协议文本不出现在正文、tool_calls/tool_use/functionCall 正确、
-参数是合法 JSON、`finish_reason`/`stop_reason` 正确、历史回放不回声协议、Gemini 面 usage 正常。
-`tools/fences.mjs` 断言普通代码块不被过滤器吃掉（有声不声明工具、声明了工具两种）。
-
-### 9. 进程模型
-
-整机只跑一个 language server（App 自己另有一个），由
-`~/.cache/magpie-agy-app/language-server.json` 公告 `{pid, port, csrf, ideVersion}`：
-
-* Magpie 每次改动都会重启插件宿主；新宿主读锁文件并用该 token 打一次 `GetAuthStatus`
-  证明存活，然后**附着**上去，不再起第二个进程；
-* 端口被外部杀掉时，下一次请求检测到不应答，清锁重启；
-* `stop()` 只关自己起的那个，附着来的一概不动。
-
-### 10. 模型合并与重名
-
-服务端按等级给不同 id，插件按 `-low|-medium|-high|-xhigh|-max` 合并成一个模型 + variants。
-等级→占位符的映射来自 `GetAvailableModels`：
-
-```
-low → MODEL_PLACEHOLDER_M527 (1)   medium → …_M526 (2)
-high → …_M525 (3)                  xhigh → …_M528 (100)
-```
-
-只有单个 id 的模型（`gemini-3-flash` 这类）把等级作为 `thinkingLevel` 字段发，不换 id。
-
-服务端还会给不同 id 同一个显示名（`gemini-4-hydrogen` 与 `gemini-4-hydrogen-tiered` 都叫
-"Gemini 4 Hydrogen"；几个旧 id 也都叫 "Gemini 3.5 Flash Lite"）。合并后按「组内 id 公共前缀」
-切开，剩余段做括注：
-
-```
-Gemini 4 Hydrogen                       gemini-4-hydrogen
-Gemini 4 Hydrogen (Tiered)              gemini-4-hydrogen-tiered
-Gemini 3.5 Flash Lite (2.5 Flash)       gemini-2.5-flash
-```
-
-### 11. 图标
-
-magpie 的 icon 字段只收 `https://` 或 `data:image`，写 `"antigravity-color"` 这种名字会被
-`iconOf()` 丢弃。所以 `auth.icon` 给的是 `assets/antigravity.svg` 的 data URI。
+1. 解析 `resources/app.asar`（16 字节头，偏移 `12` 为 JSON 头长度），提取 `dist/lsDefaults.js`、`dist/languageServer.js`、`package.json`。
+2. 在 `language_server.exe` 中扫描 `exa.language_server_pb.LanguageServerService/<Method>` 获取方法清单。
+3. 从 LS 内置前端 `/main.js` 的 `Bd("<base64>")` 解出 `FileDescriptorProto`（`cortex.proto`）。
+4. 通过二进制字符串确认 `x-antigravity-csrf-token` / `x-codeium-csrf-token`。
+5. 向本地 RPC 发送探测 JSON，利用 protojson 的字段类型报错逐项验证请求/响应字段。
 
 ---
 
-## 三、逆向依据（可复现）
+## 四、反代稳定性
 
-```powershell
-# 1) 解 asar：8 字节头 + 头 JSON 长度（offset 12）+ 文件体
-#    resources/app.asar → dist/lsDefaults.js / dist/languageServer.js / dist/paths.js / dist/authBootstrap.js
+本节记录插件在实际反代（Magpie → `agy-app` → `language_server`）下的容错机制、错误映射与已知边界。
 
-# 2) 服务端 RPC 方法名：从 language_server.exe 里扫
-#    exa.language_server_pb.LanguageServerService/<Method>
+### 1. 已实现的稳定性机制
 
-# 3) protobuf 描述符：LS 自己 serve 的 /main.js（14 MB UI bundle）里
-#    Bd("<base64>") 内嵌 FileDescriptorProto（含 522 个 message 的 cortex.proto）
+- **单实例共享与自动重连**：`language_server` 状态写入 `~/.cache/magpie-agy-app/language-server.json`（`{ pid, port, csrf, ideVersion }`）。Magpie 重启插件宿主时，新宿主先发 `GetAuthStatus`（8 秒超时）验证存活并直接附着，避免双进程争抢同一份 SQLite / 登录态；每次请求前 `ensure()` 再做一次健康检查（6 秒超时），无响应时自动 `reload()` 拉起新实例。
+- **首字节前延后发送 SSE 头**：流式请求在拿到第一段实际正文、思考或工具调用之前不调用 `openSse(res)`。若整轮为空或被过滤，客户端收到的是明确 HTTP 错误状态码（`422`）而非看似成功却无内容的 `200 text/event-stream`。
+- **空响应返回 422 而非 5xx**：被内容策略丢弃或异常终止且零输出的回合统一返回 `status: 422, code: "content_filtered"`，防止 Magpie 把它当作临时故障（5xx）陷入无止境重试。
+- **Connect 错误状态精准映射（`connect.mjs`）**：
+  - `unauthenticated` → `401`
+  - `permission_denied` → `403`
+  - `resource_exhausted` → `429`
+  - `unavailable` → `503`
+  - `deadline_exceeded` → `504`
+  - `unimplemented` → `501`
+  - `invalid_argument` → `400`
+  - 针对 Google 将真实原因包在 `invalid_argument` 内的情况，再按消息匹配 `RESOURCE_EXHAUSTED` / `code 429` / `quota` / `rate limit` → `429`，`code 503` / `no capacity` / `UNAVAILABLE` → `503`，`not signed in` / `unauthenticated` / `has_auth_token` → `401`。
+- **分段超时控制**：
+  - `language_server` 启动端口探测：`90s`
+  - 存活探测：`8s`（附着）/ `6s`（请求前检查）
+  - `GetAuthStatus` 登录校验：`30s`
+  - `GetAvailableModels` / `RetrieveUserQuotaSummary` / `GetUserStatus`：`60s`
+  - `unary` 默认：`180s`
+  - `GetModelResponse` / `StreamModelResponse`：`900s`（15 分钟）
+- **并发与动态端口**：`package.json` 声明 `magpie.maxConcurrency: 8`；本地网关默认监听 `127.0.0.1:0`，多宿主重启切换时不会因固定端口冲突导致插件加载失败。
+- **目录失败兜底**：`GetAvailableModels` 失败时不中断请求，自动回退到内置 `FALLBACK_RAW` 模型表；图标使用 `assets/antigravity.svg` 的 `data:image/svg+xml;base64,...` URI（避免 Magpie 的 `iconOf()` 丢弃裸图标名）。
 
-# 4) CSRF 头名：二进制字符串 x-antigravity-csrf-token / x-codeium-csrf-token
+### 2. 实测异常模式与已知限制
 
-# 5) 请求字段：发非法 JSON，读路 server 的 unmarshal 报错（protojson 会点名未知/类型错的字段）
-```
-
-抓到的关键事实：
-
-```
-language_server.exe  219 MB  Go  ELF/PE  CL 1042482837  2026-12-12
---help               没有 tools 相关开关；app_data_dir 必须相对
-GetAvailableModels   35 个 id（含 thinkingLevel / quotaInfo / maxOutputTokens）
-StreamModelResponse  拒绝 tools；media 只能配 prompt
-GetModelResponse     usage: inputTokens/outputTokens/thinkingOutputTokens/responseOutputTokens
-RetrieveUserQuotaSummary   groups[].buckets[]{window: 5h|weekly, remainingFraction, resetTime}
-GetUserStatus        userStatus.userTier{id:"g1-pro-tier",name:"Google AI Pro"} + email
-```
-
----
-
-## 四、参考项目
-
-| 项目 | 借了什么 | 没借什么 |
+| 现象 / 边界 | 实际原因 | 当前处理与影响 |
 | --- | --- | --- |
-| [magpie-community/plugins › agy-cli](https://github.com/magpie-community/plugins/tree/main/packages/agy-cli) | Magpie provider 骨架（auth/provider/usage 钩子的形状）、额度窗口的字段语义、账号命名走 `metadata.email`、`usageCmdOnly` 的语义、Windows 上读凭据管理器的做法、429/503 的处理思路 | ACP 通道（`agy acp`，`clientInfo` 是第三方标识）、进程池、工具 MCP 桥接 |
-| [magpie-community/plugins › agy-tui](https://github.com/magpie-community/plugins/tree/main/packages/agy-tui) | 「单实例 + 附着」的进程思路、`--conversation` 式会话作用域的启发、账号 home 隔离的教训 | 终端驱动（ConPTY 丢字符、并发 4、错误不可观测） |
-| [magpie](https://github.com/yetone/magpie) | 插件契约本身：`auth.usage` 的完整字段（`plan` / `until` / `windows[].pool|family|span|aside` …）、`iconOf()` 只收 https/data URI、`pool` 窗口替掉模型行的规则 | 内置 Antigravity provider 的 Go 实现 |
-| [magpie-community/plugins › registry.json](https://github.com/magpie-community/plugins/blob/main/registry.json) | 插件在市场里的元数据格式 | — |
-| Antigravity App 2.40.0（本机安装） | 全部协议细节：asar、language server flag、Connect RPC、CSRF、请求/响应字段、额度与套餐 RPC | — |
+| 长上下文偶发空回复（日志见 `stop=STOP_REASON_IMPROPER_FORMAT sawText=0`） | 实测在 140+ 消息、`MODEL_PLACEHOLDER_M532`（`gemini-4-neon`）上可连续出现，单次耗时约 `19–31s` | 插件记录详细日志并返回 `422`；**流式路径当前不会自动重试**（单次直透），避免在被过滤请求上重复等待 40–90s |
+| `stop=STOP_REASON_CONTENT_FILTER` | Antigravity 服务端内容策略直接丢弃整轮；实测同一请求在该账号多模型上表现一致 | 立即返回 `422`（`code: "content_filtered"`），不重试 |
+| 流已发出首字节后出错 | HTTP 响应头已锁定为 `200 text/event-stream` | OpenAI / Anthropic / Gemini 分别下发协议内 `error` 事件并结束流（OpenAI 追加 `[DONE]`），日志记录 `agy-app: stream failed` |
+| 流式响应无真实 `usage` | `StreamModelResponse` 上游不返回 token 统计 | 用字符权重 `estimateTokens()` 估算（中文 1、ASCII 0.27）；需要精确 `usage` 须走非流式 |
+| `cache_read_input_tokens` 恒为 `0` | 上游 RPC 不回传 `cached_tokens` | 只能通过首字延迟观察前缀缓存效果 |
+| 夹在自然语言中间的裸工具 JSON | 流式解析只识别开头处的裸 JSON 与显式 `<tool_call>` / ```` ```tool_call ```` 块 | 避免把正文中的代码或示例 JSON 误吃掉；正文中间缺少标签的伪调用按普通文本透传 |
+| 客户端断开取消 | `server.mjs` 当前传给 `turn()` 的 `signal` 为 `undefined` | 尚未把 `req`/`res` `close` 事件透传至上游 `AbortController`，客户端提前断开时上游流可能继续跑完直到超时 |
+| 本插件自身无 SSE 注释保活 | `agy-app` 在拿到首字节前不发响应头 | 若上游长推理期间前层代理/客户端有短首字超时，需要由外层网关（如 Magpie 本身的 `: keepalive` 注释保活）维持连接 |
+| 单 LS 进程共享 | 整机只有一个 `language_server` 承载全部并发请求 | 若该进程崩溃或卡死，在途请求会失败；下一次请求通过健康检查自动重建并恢复 |
+| 宿主重启触发重附着 | Magpie 修改本地插件目录文件会重启插件宿主 | 旧的附加进程不会被 `stop()` 误杀；新宿主通过锁文件直接复用现有 `language_server` |
+| 带图多轮对话退化 | 上游 `media` 与 `messages` 互斥 | 多轮含图请求会拍平为单条 `prompt` + `media`，缓存命中与多轮角色边界弱于纯文本对话 |
+| 订阅到期日缺失 | App RPC 未暴露订阅结束日期 | `until` 使用 7 天额度窗口的 `resetTime` 替代 |
+
+### 3. 故障排查速查
+
+- **日志位置**（Windows）：`%LOCALAPPDATA%\magpie\logs\app.log`，筛选 `agy-app:` 关键词查看模型映射、空回复 `stopReason`、LS 重启与报错状态码。
+- **锁文件状态**：检查 `~/.cache/magpie-agy-app/language-server.json`；若进程异常残留导致状态异常，删除该文件后重新发起一次请求即可触发重起。
+- **工具调用泄漏回退**：确认 `node tools\filter.mjs` 与 `node tools\tool-calls.mjs` 均通过，并检查 Magpie 是否加载了最新目录（`magpie plugin list`）。
 
 ---
 
-## 五、目录结构
+## 五、参考项目
 
-```
+| 项目 | 借鉴内容 | 未采用内容 | 原因 |
+| --- | --- | --- | --- |
+| [magpie-community/plugins › agy-cli](https://github.com/magpie-community/plugins/tree/main/packages/agy-cli) | Magpie provider 钩子骨架（`auth` / `provider` / `usage`）、额度窗口字段语义、`metadata.email` 账号命名、`usageCmdOnly` 约定、Windows 凭据管理器读取思路、429/503 错误归类 | ACP 通道（`agy acp`）、多进程池、工具 MCP 桥接 | ACP 携带第三方 `clientInfo`，且需要额外维护 CLI 与 MCP 桥 |
+| [magpie-community/plugins › agy-tui](https://github.com/magpie-community/plugins/tree/main/packages/agy-tui) | 单实例 + 附着进程模型、会话级作用域思路、多进程共享 home 的避坑经验 | ConPTY 终端驱动 | 存在丢字符、并发受限（4）与错误不可观测问题 |
+| [yetone/magpie](https://github.com/yetone/magpie) | 插件宿主契约：`auth.usage` 的 `plan` / `until` / `windows[].pool\|family\|span` 规则、`iconOf()` 仅接收 `https://` 或 `data:image` 的约束 | 内置 Antigravity Go 实现 | 本插件改为复用本机官方 `language_server` 进程 |
+| [QuantumNous/new-api](https://github.com/QuantumNous/new-api) | 统一中间表示（IR）+ 各方言入/出适配器的分层架构 | 完整服务端管理与计费体系 | 插件只负责单机协议转换 |
+| [magpie-community/plugins › registry.json](https://github.com/magpie-community/plugins/blob/main/registry.json) | 插件市场元数据格式 | — | — |
+| Antigravity App `2.40.0`（本机） | `app.asar` 启动参数、`language_server` Connect RPC、CSRF 头、字段结构、额度与套餐 RPC | — | 作为本机官方上游通道直接调用 |
+
+---
+
+## 六、目录结构
+
+```text
 agy-app/
-├─ index.mjs        Magpie provider：auth（含 usage 钩子、icon）、provider.models、config
-├─ server.mjs       三面网关：OpenAI /v1/chat/completions + Anthropic /v1/messages + Gemini /v1beta
-├─ translate.mjs    IR + 三种方言的入/出适配器、工具协议、流式过滤器
-├─ connect.mjs      Connect 客户端：unary / server-stream / 错误→HTTP 状态
-├─ ls.mjs           language server 生命周期：App 的 flag、asar 取版本、单实例锁、健康检查与重启
-├─ models.mjs       模型表拉取、等级合并、等级→占位符、重名消歧、effortOf
-├─ signin.mjs       只读系统凭据拿 id_token_email（Win CredReadW / macOS security / Linux token 文件）
-├─ assets/antigravity.svg
+├─ index.mjs           Magpie provider 入口：auth / usage / icon / provider.models / config
+├─ server.mjs          三面本地 HTTP 网关（OpenAI / Anthropic / Gemini）与 SSE 延迟开流
+├─ translate.mjs       统一 IR、三方言转换、工具协议注入、裸 JSON 感知流式过滤器
+├─ connect.mjs         Connect RPC 客户端（unary / server-stream）与错误状态码映射
+├─ ls.mjs              language_server 生命周期、asar 版本提取、单实例锁与健康检查
+├─ models.mjs          实时模型拉取、快照兜底、等级合并、重名消歧与 effortOf
+├─ signin.mjs          跨平台只读读取 id_token_email（Win / macOS / Linux）
+├─ package.json        包元数据（@world28afk/agy-app、maxConcurrency: 8）
+├─ assets/
+│  └─ antigravity.svg  Providers 页 data URI 图标
 └─ tools/
-   ├─ smoke.mjs     端到端自检
-   ├─ effort.mjs    等级路由断言
-   ├─ filter.mjs    工具协议分块、裸 JSON 与超大参数测试
-   ├─ tool-calls.mjs 假 LS 回放漏标签写入，校验三面工具调用
-   ├─ translate.mjs 三面转译与工具调用断言
-   ├─ fences.mjs    Markdown 代码块不被过滤器吃掉
-   └─ quota.mjs     额度窗口预览
+   ├─ filter.mjs       离线单测：工具分块、裸 JSON、漏开标签、超大参数与防误判
+   ├─ tool-calls.mjs   离线集成测试：假 LS 回放漏标签长写入，校验三面输出
+   ├─ effort.mjs       离线单测：思考等级解析、映射与兜底
+   ├─ fences.mjs       在线测试：Markdown 代码块不被过滤器误吞
+   ├─ translate.mjs    在线测试：三面转译、工具调用、历史回放与 usage
+   ├─ quota.mjs        在线测试：额度窗口与账号信息预览
+   └─ smoke.mjs        在线端到端冒烟测试
 ```
 
 ---
 
-## 六、限制
+## 七、许可
 
-* 只有 App 已安装且已登录时可用，没有回退到别的通道。
-* `media` 不能与 `messages` 同发：带图的一轮降级为单条 `prompt` + `media`（角色写在文本里）。
-* 流式不给 usage；只有一次性调用（`GetModelResponse`）有真实 token 数。
-* 思考过程是否出现由模型决定：`thinkingTokens` 有值而文本为空是正常情况，插件不补写。
-* `tools` 靠文本协议模拟：模型偶尔不按格式写（直接回散文），也偶尔漏掉开标签、只写裸 JSON 与 `</tool_call>`。以工具调用 JSON 开头的回复现在在流式和一次性两条路径都会按声明的工具名识别；夹在散文中间、需要从自然语言里猜意图的调用仍然无法可靠还原。
-* App 不暴露订阅到期日，`until` 用的是 7 天额度窗口的 reset。
-* 与 Google 账号相关的一切风险与 App 直连相同：账号看到的请求就是 App 的请求。
-* **被内容策略静默丢弃的回合**：某些内容会被 Antigravity 服务端丢掉 —— 实测同一请求在该账号的
-  每个模型上都返回空（无正文、无工具调用，耗时 40–90 秒）。这不是插件故障，也不是模型选择问题；
-  在尚未开始输出时，插件通过 HTTP 422 返回错误。流式响应已经开始时，错误会随流返回。
-
-## 许可
-
-MIT。协议细节来自本机 Antigravity App 的静态分析与运行时探测，未包含其任何代码或数据。
-
+MIT。协议细节来自本机 Antigravity App 的静态分析与运行时探测，仓库不包含其任何代码、资源或凭据数据。
