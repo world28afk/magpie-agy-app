@@ -68,5 +68,64 @@ function check(label, got, want) {
   check("protocol still asks for tool_call", /<tool_call>/.test(proto), true)
 }
 
+// Observed from Gemini Neon: two bare JSON writes with no opening tags, each
+// followed by </tool_call>, and a CSS payload larger than the old 16 KB flush.
+{
+  const css = ":root {\n  color-scheme: dark;\n  --bg: #1a1b1f;\n}\n" + "a { color: red; }\n".repeat(2600)
+  const raw = "\n\n\n" + JSON.stringify({ name: "write", arguments: { path: "page/style.css", content: css } }) + "</tool_call>\n"
+    + JSON.stringify({ name: "write", arguments: { path: "page/app.js", content: "console.log('ok')\n" + "// \n".repeat(900) } }) + "</tool_call>"
+  for (const chunk of [raw.length, 1, 7, 4096]) {
+    const f = createStreamFilter({ enabled: true, toolNames: ["write", "read"] })
+    let text = ""
+    for (let i = 0; i < raw.length; i += chunk) text += f.feed(raw.slice(i, i + chunk))
+    text += f.end()
+    check(`bare writes split ${chunk}: no leaked text`, text, "")
+    check(`bare writes split ${chunk}: two calls`, f.calls.map((c) => c.name), ["write", "write"])
+    check(`bare writes split ${chunk}: large args intact`, f.calls[0]?.args.content === css, true)
+    check(`bare writes split ${chunk}: second path`, f.calls[1]?.args.path, "page/app.js")
+  }
+  const one = parseAssistantText(raw, { toolNames: ["write", "read"] })
+  check("one-shot bare writes text", one.text, "")
+  check("one-shot bare writes calls", one.calls.map((c) => c.args.path), ["page/style.css", "page/app.js"])
+  check("one-shot bare writes large args intact", one.calls[0]?.args.content === css, true)
+}
+
+// A normal JSON answer or a JSON example must survive even when tools exist.
+{
+  const answer = '{\n  "name": "demo",\n  "version": 1\n}'
+  const f = createStreamFilter({ enabled: true, toolNames: ["write"] })
+  const got = f.feed(answer) + f.end()
+  check("plain JSON answer survives", got, answer)
+  check("plain JSON answer is not a call", f.calls.length, 0)
+  const one = parseAssistantText(answer, { toolNames: ["write"] })
+  check("one-shot plain JSON survives", one.text, answer)
+  check("one-shot plain JSON is not a call", one.calls.length, 0)
+}
+
+// A bare object naming an undeclared tool is text, not a call.
+{
+  const raw = '{"name":"shell","arguments":{"command":"dir"}}'
+  const f = createStreamFilter({ enabled: true, toolNames: ["read"] })
+  const got = f.feed(raw) + f.end()
+  check("undeclared bare tool stays text", got, raw)
+  check("undeclared bare tool makes no call", f.calls.length, 0)
+}
+
+// Arrays of calls and tagged calls with arrays still parse; an unterminated
+// bare object is returned as text.
+{
+  const arr = '[{"name":"read","arguments":{"path":"a"}},{"name":"read","arguments":{"path":"b"}}]'
+  const f = createStreamFilter({ enabled: true, toolNames: ["read"] })
+  check("bare array swallowed", f.feed(arr.slice(0, 8)) + f.feed(arr.slice(8)) + f.end(), "")
+  check("bare array calls", f.calls.map((c) => c.args.path), ["a", "b"])
+  const bad = createStreamFilter({ enabled: true, toolNames: ["read"] })
+  check("unterminated bare object returned as text", bad.feed('{"name":"read","arguments":{"path":"a"') + bad.end(), '{"name":"read","arguments":{"path":"a"')
+  check("unterminated bare object makes no call", bad.calls.length, 0)
+  const tagged = createStreamFilter({ enabled: true, toolNames: ["write"] })
+  const body = '<tool_call>' + JSON.stringify({ name: "write", arguments: { path: "x", content: "x".repeat(20000) } }) + '</tool_call>'
+  check("large tagged call swallowed", tagged.feed(body) + tagged.end(), "")
+  check("large tagged call parsed", tagged.calls[0]?.args.content.length, 20000)
+}
+
 console.log(failed ? `${failed} check(s) failed` : "FILTER OK")
 process.exitCode = failed ? 1 : 0

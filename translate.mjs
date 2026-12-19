@@ -289,39 +289,116 @@ function sha(text) {
 
 // ---------------------------------------------------------------- reply in
 
+function toolNameSet(toolNames) {
+  if (!toolNames) return null
+  const list = typeof toolNames === "string" ? [toolNames] : [...toolNames]
+  const names = list.map((t) => (typeof t === "string" ? t : t?.name)).filter(Boolean)
+  return names.length ? new Set(names) : null
+}
+
+// parseCallValue accepts one object or an array of { name, arguments } objects.
+// When the request declared tools, only their names are calls; without a list,
+// an explicit arguments/function field is required so a JSON answer containing
+// merely a "name" property is left alone.
+function parseCallValue(raw, allowed) {
+  let parsed = null
+  try {
+    parsed = JSON.parse(String(raw).trim())
+  } catch {
+    return null
+  }
+  const list = Array.isArray(parsed) ? parsed : [parsed]
+  const found = []
+  for (const one of list) {
+    if (!one || typeof one !== "object" || Array.isArray(one)) continue
+    const name = typeof one.name === "string" ? one.name : typeof one.tool === "string" ? one.tool : typeof one.function?.name === "string" ? one.function.name : ""
+    if (!name || (allowed && !allowed.has(name))) continue
+    const shaped =
+      Object.prototype.hasOwnProperty.call(one, "arguments") ||
+      Object.prototype.hasOwnProperty.call(one, "args") ||
+      Object.prototype.hasOwnProperty.call(one, "parameters") ||
+      (one.function && typeof one.function === "object")
+    if (!allowed && !shaped) continue
+    const args = one.arguments ?? one.args ?? one.function?.arguments ?? one.parameters ?? {}
+    found.push({ name, args: parseArgs(args) })
+  }
+  return found.length ? found : null
+}
+
+// jsonValueEnd returns the index just past the complete JSON object/array that
+// starts at `start`, or -1 while it is still incomplete. Strings are scanned so
+// braces and escaped quotes inside file contents do not end the value early.
+function jsonValueEnd(text, start) {
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === "\\") escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') inString = true
+    else if (ch === "{" || ch === "[") depth++
+    else if (ch === "}" || ch === "]") {
+      depth--
+      if (depth === 0) return i + 1
+      if (depth < 0) return -1
+    }
+  }
+  return -1
+}
+
 // parseAssistantText pulls tool calls out of an answer.
-// The declared protocol is the tagged block; a Markdown fence or a bare JSON
-// object is accepted too, since a model occasionally forgets the tag.
-export function parseAssistantText(text) {
+// The declared protocol is the tagged block; a Markdown fence or bare JSON
+// objects are accepted too. A model sometimes omits the opening <tool_call>
+// and writes `{...}</tool_call>` once per call, so trailing closers are consumed
+// between adjacent bare values as well.
+export function parseAssistantText(text, { toolNames } = {}) {
+  const allowed = toolNameSet(toolNames)
   const calls = []
   let rest = String(text || "")
 
+  const push = (list) => {
+    for (const call of list) calls.push({ id: `call_${randomUUID().replace(/-/g, "").slice(0, 20)}`, ...call })
+  }
   const take = (raw) => {
-    let parsed = null
-    try {
-      parsed = JSON.parse(raw.trim())
-    } catch {
-      return false
-    }
-    const list = Array.isArray(parsed) ? parsed : [parsed]
-    let took = false
-    for (const one of list) {
-      const name = one?.name || one?.tool || one?.function?.name
-      if (!name) continue
-      const args = one.arguments ?? one.args ?? one.function?.arguments ?? one.parameters ?? {}
-      calls.push({ id: `call_${randomUUID().replace(/-/g, "").slice(0, 20)}`, name, args: parseArgs(args) })
-      took = true
-    }
-    return took
+    const list = parseCallValue(raw, allowed)
+    if (!list) return false
+    push(list)
+    return true
   }
 
   rest = rest.replace(new RegExp(`${escape(OPEN)}([\\s\\S]*?)${escape(CLOSE)}`, "g"), (m, inner) => (take(inner) ? "" : m))
   rest = rest.replace(new RegExp(`${escape(FENCE_OPEN)}\\s*\\n?([\\s\\S]*?)${escape(FENCE_CLOSE)}`, "g"), (m, inner) => (take(inner) ? "" : m))
 
-  // a whole answer that is one JSON object (or a list of them)
-  const trimmed = rest.trim()
-  if (!calls.length && /^[[{]/.test(trimmed) && trimmed.length < 32_000) {
-    if (take(trimmed)) rest = ""
+  // bare JSON tool calls at the start of the answer, including concatenated
+  // objects and the stray closing tags the model leaves between them
+  if (!calls.length) {
+    let pos = 0
+    while (pos < rest.length && /\s/.test(rest[pos])) pos++
+    let found = false
+    for (;;) {
+      if (rest[pos] !== "{" && rest[pos] !== "[") break
+      const end = jsonValueEnd(rest, pos)
+      if (end < 0) break
+      const list = parseCallValue(rest.slice(pos, end), allowed)
+      if (!list) break
+      push(list)
+      found = true
+      pos = end
+      for (;;) {
+        while (pos < rest.length && /\s/.test(rest[pos])) pos++
+        if (rest.startsWith(CLOSE, pos)) {
+          pos += CLOSE.length
+          continue
+        }
+        break
+      }
+    }
+    if (found) rest = rest.slice(pos)
   }
   return { text: rest.replace(/\n{3,}/g, "\n\n").trim(), calls }
 }
@@ -333,18 +410,21 @@ function escape(s) {
 // ---------------------------------------------------------------- stream filter
 
 // createStreamFilter keeps the tool protocol away from the client while the
-// answer streams: <tool_call>…</tool_call> blocks are swallowed and become calls,
-// everything else is answer text.
+// answer streams: <tool_call>…</tool_call> blocks, fenced blocks and bare JSON
+// tool calls are swallowed and become calls, everything else is answer text.
 //
-// Only the declared openers count, and only when the request offered tools: a
-// Markdown code fence in a normal answer must pass through untouched, and a
-// block that turns out not to be valid JSON is put back as text rather than
-// disappearing.
-export function createStreamFilter({ enabled = true } = {}) {
+// Bare JSON is recognised only at the start of the answer and must match a
+// declared tool when toolNames is given, so an ordinary JSON answer or a code
+// fence still passes through. A block that is not valid tool JSON is put back
+// as text rather than disappearing.
+export function createStreamFilter({ enabled = true, toolNames } = {}) {
+  const allowed = toolNameSet(toolNames)
   const openers = enabled ? [OPEN, FENCE_OPEN] : []
+  const MAX_CALL_CHARS = 8 * 1024 * 1024
   let buf = ""
-  let mode = "text" // "text" | "call"
+  let mode = openers.length ? "start" : "text" // start | bare | after | call | text
   let closer = CLOSE
+  let bare = null
   const calls = []
 
   const tailOfAnyOpener = () => {
@@ -361,21 +441,36 @@ export function createStreamFilter({ enabled = true } = {}) {
   }
 
   const takeCall = (raw) => {
-    let parsed = null
-    try {
-      parsed = JSON.parse(raw.trim())
-    } catch {
-      return false
+    const list = parseCallValue(raw, allowed)
+    if (!list) return false
+    for (const call of list) calls.push({ id: `call_${randomUUID().replace(/-/g, "").slice(0, 20)}`, ...call })
+    return true
+  }
+
+  const startBare = (pos) => {
+    bare = { lead: 0, pos, depth: 0, inString: false, escaped: false }
+  }
+
+  // Advance the scanner from where the previous chunk stopped. Returns the end
+  // index once the outer object/array closes, otherwise -1.
+  const scanBare = () => {
+    for (; bare.pos < buf.length; bare.pos++) {
+      const ch = buf[bare.pos]
+      if (bare.inString) {
+        if (bare.escaped) bare.escaped = false
+        else if (ch === "\\") bare.escaped = true
+        else if (ch === '"') bare.inString = false
+        continue
+      }
+      if (ch === '"') bare.inString = true
+      else if (ch === "{" || ch === "[") bare.depth++
+      else if (ch === "}" || ch === "]") {
+        bare.depth--
+        if (bare.depth === 0) return bare.pos + 1
+        if (bare.depth < 0) return -2
+      }
     }
-    const list = Array.isArray(parsed) ? parsed : [parsed]
-    let took = false
-    for (const one of list) {
-      const name = one?.name || one?.tool || one?.function?.name
-      if (!name) continue
-      calls.push({ id: `call_${randomUUID().replace(/-/g, "").slice(0, 20)}`, name, args: parseArgs(one.arguments ?? one.args ?? one.function?.arguments ?? {}) })
-      took = true
-    }
-    return took
+    return -1
   }
 
   return {
@@ -384,6 +479,64 @@ export function createStreamFilter({ enabled = true } = {}) {
       buf += delta
       let out = ""
       for (;;) {
+        if (mode === "start") {
+          let pos = 0
+          while (pos < buf.length && /\s/.test(buf[pos])) pos++
+          if (pos === buf.length) return out
+          if (buf[pos] === "{" || buf[pos] === "[") {
+            startBare(pos)
+            mode = "bare"
+            continue
+          }
+          mode = "text"
+          continue
+        }
+        if (mode === "bare") {
+          const end = scanBare()
+          if (end === -1) return out
+          if (end >= 0 && takeCall(buf.slice(bare.lead, end))) {
+            buf = buf.slice(end)
+            bare = null
+            mode = "after"
+            continue
+          }
+          // Not a tool call (or invalid JSON): keep the bytes as normal text.
+          if (end < 0) {
+            out += buf
+            buf = ""
+            bare = null
+            mode = "text"
+            return out
+          }
+          out += buf.slice(0, end)
+          buf = buf.slice(end)
+          bare = null
+          mode = "text"
+          continue
+        }
+        if (mode === "after") {
+          // Between bare calls the model may write whitespace and stray
+          // closing tags. Discard those; a partial closer waits for more bytes.
+          for (;;) {
+            let n = 0
+            while (n < buf.length && /\s/.test(buf[n])) n++
+            if (n) buf = buf.slice(n)
+            if (!buf.length) return out
+            if (buf.startsWith(CLOSE)) {
+              buf = buf.slice(CLOSE.length)
+              continue
+            }
+            if (buf.length < CLOSE.length && CLOSE.startsWith(buf)) return out
+            break
+          }
+          if (buf[0] === "{" || buf[0] === "[") {
+            startBare(0)
+            mode = "bare"
+            continue
+          }
+          mode = "text"
+          continue
+        }
         if (mode === "text") {
           if (!openers.length) {
             // nothing to look for: hand everything over and forget it, or the
@@ -407,10 +560,13 @@ export function createStreamFilter({ enabled = true } = {}) {
         }
         const end = buf.indexOf(closer)
         if (end < 0) {
-          if (buf.length > 16_000) {
-            out += buf
+          // Large file writes legitimately exceed 16 KB before the closing tag
+          // arrives. Keep buffering rather than leaking the call as text.
+          if (buf.length > MAX_CALL_CHARS) {
+            out += (closer === FENCE_CLOSE ? FENCE_OPEN : OPEN) + buf
             buf = ""
             mode = "text"
+            return out
           }
           return out
         }
@@ -423,6 +579,19 @@ export function createStreamFilter({ enabled = true } = {}) {
     },
     // end flushes the tail; a trailing call with no closing tag is still taken
     end() {
+      if (mode === "start" || mode === "after") {
+        buf = ""
+        mode = "text"
+        bare = null
+        return ""
+      }
+      if (mode === "bare") {
+        const tail = buf
+        buf = ""
+        mode = "text"
+        bare = null
+        return tail
+      }
       const tail = buf
       buf = ""
       if (!tail) return ""

@@ -164,7 +164,8 @@ magpie quota refresh agy-app --json
 node tools\smoke.mjs    # 起 LS → 列模型 → OpenAI 流 → Anthropic 流 → 一次性(带 usage) → 工具 → 额度
 node tools\translate.mjs # 16 项断言：三面转译、工具调用、协议文本不泄漏、历史回放
 node tools\fences.mjs   # 普通 Markdown 代码块不被工具过滤器吃掉
-node tools\filter.mjs   # 16 项断言：reasoning / tool_call / 正文的分流与逐字符流
+node tools\filter.mjs   # 工具协议分块、裸 JSON、漏开标签与超大参数
+node tools\tool-calls.mjs # 假 LS 回放截图里的漏标签长写入，校验三面工具调用
 node tools\effort.mjs   # 14 项断言：等级映射、默认 high、旧 id 后缀、无等级模型
 node tools\quota.mjs    # 带上 magpie 之前，先看窗口摊出来是什么样
 ```
@@ -333,11 +334,13 @@ LS 没有原生工具（`StreamModelResponse` 明确回 `tools and tool_choice a
 * 尾部若可能是开头（`<tool`、`\`\`\`tool_call` 的前缀）就暂留几字节，确定不是再放行；
 * `<reasoning>…</reasoning>` 里的内容走**思考流**（`reasoning_content` / `thinking` 块），不进正文；
 * 命中 `<tool_call>` 就吞到结尾，解出 `{name, arguments}` 变成 `tool_calls`；
-* 解不出来（不是合法 JSON）就**原样放回去**，而不是让它消失；
+* 模型漏写开头的 `<tool_call>`、只输出 `{"name":"write",…}</tool_call>` 时，开头处的裸 JSON 也会被识别；声明了工具时只接受目录里的工具名，普通 JSON 问答和未知名字原样通过；
+* 裸 JSON 可以连续多个，中间的 `</tool_call>` 与空白会一并吞掉；JSON 字符串内部的括号和转义不会截断大段文件内容，显式标签内的调用也不再在 16 KB 处提前放行；
+* 解不出来（不是合法 JSON 或不是声明的工具）就**原样放回去**，而不是让它消失；
 * 一次请求多工具 → 多个块，逐个转成 tool_calls（OpenAI 带 `index`）。
 
-一次性回复走 `parseAssistantText()`：标签块、Markdown `\`\`\`tool_call` 围栏、整段就是一个 JSON 对象，
-三种都认，同样从正文里扣掉。
+一次性回复走 `parseAssistantText()`：标签块、Markdown `\`\`\`tool_call` 围栏、开头处的裸 JSON 对象或数组
+（包括连续多个和漏开标签留下的 `</tool_call>`），都同样从正文里扣掉。
 
 `tools/translate.mjs` 有 16 项断言覆盖三面：协议文本不出现在正文、tool_calls/tool_use/functionCall 正确、
 参数是合法 JSON、`finish_reason`/`stop_reason` 正确、历史回放不回声协议、Gemini 面 usage 正常。
@@ -440,7 +443,8 @@ agy-app/
 └─ tools/
    ├─ smoke.mjs     端到端自检
    ├─ effort.mjs    等级路由断言
-   ├─ filter.mjs    工具协议分块测试
+   ├─ filter.mjs    工具协议分块、裸 JSON 与超大参数测试
+   ├─ tool-calls.mjs 假 LS 回放漏标签写入，校验三面工具调用
    ├─ translate.mjs 三面转译与工具调用断言
    ├─ fences.mjs    Markdown 代码块不被过滤器吃掉
    └─ quota.mjs     额度窗口预览
@@ -454,7 +458,7 @@ agy-app/
 * `media` 不能与 `messages` 同发：带图的一轮降级为单条 `prompt` + `media`（角色写在文本里）。
 * 流式不给 usage；只有一次性调用（`GetModelResponse`）有真实 token 数。
 * 思考过程是否出现由模型决定：`thinkingTokens` 有值而文本为空是正常情况，插件不补写。
-* `tools` 靠文本协议模拟：模型偶尔不按格式写（直接回散文），也偶尔忘记标签 —— 一次性回复还能认出裸 JSON，流式只能靠标签与围栏，认不出就按正文放过。
+* `tools` 靠文本协议模拟：模型偶尔不按格式写（直接回散文），也偶尔漏掉开标签、只写裸 JSON 与 `</tool_call>`。以工具调用 JSON 开头的回复现在在流式和一次性两条路径都会按声明的工具名识别；夹在散文中间、需要从自然语言里猜意图的调用仍然无法可靠还原。
 * App 不暴露订阅到期日，`until` 用的是 7 天额度窗口的 reset。
 * 与 Google 账号相关的一切风险与 App 直连相同：账号看到的请求就是 App 的请求。
 * **被内容策略静默丢弃的回合**：某些内容会被 Antigravity 服务端丢掉 —— 实测同一请求在该账号的

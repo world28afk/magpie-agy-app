@@ -73,7 +73,7 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
 
     if (!ctx.streamed) {
       const out = await unary(ls.base, ls.csrf, "GetModelResponse", request, { timeoutMs: 900_000, signal: ctx.signal })
-      const parsed = parseAssistantText(out?.response ?? "")
+      const parsed = parseAssistantText(out?.response ?? "", { toolNames: ir.tools.map((t) => t.name) })
       const thinking = typeof out?.thinking === "string" ? out.thinking : ""
       const usage = usageOf(out?.usage, estimateTokens(JSON.stringify(request)), estimateTokens(parsed.text))
       return {
@@ -90,7 +90,7 @@ export function createGateway({ ls, log = () => {}, getCatalog = () => null, onC
     // nor a call is retried once, and then reported as an error — an empty 200
     // is what makes a client look dead and keep asking.
     const once = async () => {
-      const filter = createStreamFilter({ enabled: ir.tools.length > 0 })
+      const filter = createStreamFilter({ enabled: ir.tools.length > 0, toolNames: ir.tools.map((t) => t.name) })
       let text = ""
       let thinking = ""
       // a turn that only calls tools must not leave stray whitespace in the
