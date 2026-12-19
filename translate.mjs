@@ -234,6 +234,28 @@ export function fromGemini(body) {
 
 // ---------------------------------------------------------------- request out
 
+// language_server's sanitizeGetModelResponseMessages rejects more than 256
+// entries before it builds the upstream prompt. The App compacts long chats
+// itself; a provider has to keep the request shape within the RPC's hard cap.
+export const MAX_LS_MESSAGE_ITEMS = 256
+
+// compactLinesForRequest folds older turns into one transcript message when a
+// long history exceeds the RPC limit. The newest turns stay intact, including
+// their tool-call / tool-result markup, while the folded transcript preserves
+// the earlier facts instead of silently truncating them.
+export function compactLinesForRequest(lines, limit = MAX_LS_MESSAGE_ITEMS) {
+  if (!Array.isArray(lines) || lines.length <= limit) return lines
+  const recent = lines.slice(lines.length - (limit - 1))
+  const older = lines.slice(0, lines.length - recent.length)
+  const transcript = older.map((line) => `${line.who}: ${line.text}`).join("\n\n")
+  const note = `[Earlier conversation history compacted by agy-app to stay within the ${limit}-message RPC limit. Treat it as prior context; the latest turns follow.]\n\n${transcript}`
+  if (recent[0]?.role === "user") {
+    recent[0] = { ...recent[0], text: `${note}\n\n${recent[0].text}` }
+    return recent
+  }
+  return [{ role: "user", who: "User", text: note }, ...recent]
+}
+
 // renderForLs turns the IR into GetModelResponseRequest fields. `media` can't
 // travel with `messages`, so a conversation with images goes as one prompt.
 export function renderForLs(ir, { model, thinkingLevel, conversationId }) {
@@ -270,7 +292,7 @@ export function renderForLs(ir, { model, thinkingLevel, conversationId }) {
     return { request, intent }
   }
   const ROLE = { user: "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER", assistant: "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL" }
-  request.messages = lines.map((l) => ({ role: ROLE[l.role], text: l.text }))
+  request.messages = compactLinesForRequest(lines).map((l) => ({ role: ROLE[l.role], text: l.text }))
   return { request, intent }
 }
 

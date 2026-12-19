@@ -176,6 +176,7 @@ curl http://127.0.0.1:<port>/v1/messages `
 ```powershell
 node tools\filter.mjs      # 工具协议分块、裸 JSON、漏开标签、超大参数与防误判断言
 node tools\tool-calls.mjs  # 假 LS 回放漏标签长写入，校验 OpenAI / Anthropic / Gemini 三面
+node tools\history-limit.mjs # 长历史折叠（>256 条）、边界 256 条与超限错误映射为 400
 node tools\effort.mjs      # 14 项断言：等级映射、默认 high、旧后缀兼容、无等级模型
 node tools\fences.mjs      # 真实 LS：普通 Markdown 代码块不被过滤器吞掉
 node tools\translate.mjs   # 真实 LS：三面转译、工具调用、无协议泄漏、历史回放、usage
@@ -230,8 +231,9 @@ node tools\smoke.mjs       # 真实 LS 端到端冒烟（全部通过输出 SMOK
 - `model`：`MODEL_PLACEHOLDER_*`（或 `MODEL_GOOGLE_GEMINI_*`）
 - `thinkingLevel`：`1`（low）、`2`（medium）、`3`（high）、`5`（xhigh / max）；服务端广告值 `100` 实际发送会被拒绝，`models.mjs` 会自动映射为 `5`
 - `prompt` / `messages[]` / `media[]`：`media` 与 `messages` 互斥；带图请求自动降级为单条 `prompt` + `media` 并在文本中标注 `User:` / `Assistant:` 角色
+- `messages[]` 条数上限：`language_server` 的 `sanitizeGetModelResponseMessages` 会在入口检查 `len(messages) > 256`，超过即返回 `resource_exhausted: messages exceeds maximum of 256 items`。Antigravity App 自身的长对话由 cascade 的上下文压缩（compaction）处理，不会把无限增长的原始轮次直接送进这个数组；`agy-app` 因此在本地对超长历史做折叠（见下文）
 - `conversationId`：用于 Google 隐式前缀缓存作用域
-- `tools` / `tool_choice`：上游明确拒绝（`tools and tool_choice are not supported by StreamModelResponse`）
+- `tools` / `tool_choice`：`StreamModelResponse` 明确拒绝（`tools and tool_choice are not supported by StreamModelResponse`）；`GetModelResponse` 的协议描述符虽然包含原生 `tools` / `tool_calls` / `tool_call_id` 字段，但流式路径仍统一使用文本工具协议
 
 ### 3. 三面转译与统一 IR
 
@@ -265,13 +267,22 @@ Gemini /v1beta/...:generateContent   ─┘                  ▲                
 - 单 ID 模型（如 `gemini-3-flash`）若带有效 `thinkingLevel`，则固定 placeholder 并通过请求体 `thinkingLevel` 切换档位。
 - 多个不同 ID 共享相同显示名时（如 `gemini-4-hydrogen` 与 `gemini-4-hydrogen-tiered`），按 ID 公共前缀提取差异段追加括注，避免 UI 重名。
 
-### 6. 前缀缓存与思考透传
+### 6. 长历史折叠（256 条消息 RPC 上限）
+
+`translate.mjs` 导出 `MAX_LS_MESSAGE_ITEMS = 256` 与 `compactLinesForRequest()`：
+
+- `renderForLs()` 先把 IR 渲染成 `User:` / `Assistant:` 行，再在无媒体路径映射为 `messages[]`。
+- 行数 `<= 256` 时原样发送，不做任何改动。
+- 行数 `> 256` 时保留最近 `255` 行原样，将更早的行按 `who: text` 拼成一份 transcript；若保留段首行是 `user`，直接并入该条 `user` 消息；若首行是 `assistant`，则在前面补一条 `user` 摘要消息，总数正好为 `256`。
+- 折叠保留完整旧内容（包括 `<tool_call>`、`<tool_result>` 标记与文件路径），只减少消息项数，不静默截断早期上下文；因此 OpenCode 这类包含大量工具轮次的长会话仍能继续工作。
+
+### 7. 前缀缓存与思考透传
 
 - `conversationId` 优先取客户端请求头 `x-conversation-id` / `x-magpie-session` / `x-client-request-id`，否则计算 `sha256(system + "\0" + 首个 user 文本)` 前 24 位 hex，保证同一对话前缀稳定、跨宿主重启不变。
 - 上游接口不回传 `cached_tokens`，因此响应里的 `cache_read_input_tokens` / `cached_tokens` 固定为 `0`——这表示上游未上报计数，而非未命中缓存。
 - 思考链仅做透传：上游给 `deltaThinking` / `thinking` 就输出 `reasoning_content` / `thinking`；不伪造或补写思考内容。实测官方 App 客户端的 `StreamAgentStateUpdates` 在本机也只下发不透明的 `thinkingSignature`，无明文 `rawThinking`。
 
-### 7. 为什么不走 Agent (cascade) 通道
+### 8. 为什么不走 Agent (cascade) 通道
 
 插件曾实测驱动 `StartCascade` → `SendUserCascadeMessage` → `StreamAgentStateUpdates`，但确认该通道无法承载外部客户端的工具循环：
 
@@ -282,7 +293,7 @@ Gemini /v1beta/...:generateContent   ─┘                  ▲                
 
 因此 provider 工具轮继续走 `StreamModelResponse` / `GetModelResponse` + 文本协议过滤，保证工具始终由调用方在本地权限边界内执行。
 
-### 8. 逆向与字段确认方式（可复现）
+### 9. 逆向与字段确认方式（可复现）
 
 1. 解析 `resources/app.asar`（16 字节头，偏移 `12` 为 JSON 头长度），提取 `dist/lsDefaults.js`、`dist/languageServer.js`、`package.json`。
 2. 在 `language_server.exe` 中扫描 `exa.language_server_pb.LanguageServerService/<Method>` 获取方法清单。
@@ -299,6 +310,7 @@ Gemini /v1beta/...:generateContent   ─┘                  ▲                
 ### 1. 已实现的稳定性机制
 
 - **单实例共享与自动重连**：`language_server` 状态写入 `~/.cache/magpie-agy-app/language-server.json`（`{ pid, port, csrf, ideVersion }`）。Magpie 重启插件宿主时，新宿主先发 `GetAuthStatus`（8 秒超时）验证存活并直接附着，避免双进程争抢同一份 SQLite / 登录态；每次请求前 `ensure()` 再做一次健康检查（6 秒超时），无响应时自动 `reload()` 拉起新实例。
+- **长历史自动折叠**：超过 `language_server` 的 `256` 条消息硬上限时，`compactLinesForRequest()` 将较早轮次折叠为一条完整 transcript 消息并保留最近 `255` 条原始轮次，保证发往 LS 的请求始终 `<= 256` 项，避免因会话变长触发超限错误和整条重试链。
 - **首字节前延后发送 SSE 头**：流式请求在拿到第一段实际正文、思考或工具调用之前不调用 `openSse(res)`。若整轮为空或被过滤，客户端收到的是明确 HTTP 错误状态码（`422`）而非看似成功却无内容的 `200 text/event-stream`。
 - **空响应返回 422 而非 5xx**：被内容策略丢弃或异常终止且零输出的回合统一返回 `status: 422, code: "content_filtered"`，防止 Magpie 把它当作临时故障（5xx）陷入无止境重试。
 - **Connect 错误状态精准映射（`connect.mjs`）**：
@@ -310,6 +322,7 @@ Gemini /v1beta/...:generateContent   ─┘                  ▲                
   - `unimplemented` → `501`
   - `invalid_argument` → `400`
   - 针对 Google 将真实原因包在 `invalid_argument` 内的情况，再按消息匹配 `RESOURCE_EXHAUSTED` / `code 429` / `quota` / `rate limit` → `429`，`code 503` / `no capacity` / `UNAVAILABLE` → `503`，`not signed in` / `unauthenticated` / `has_auth_token` → `401`。
+  - `language_server` 的本地请求校验错误也会用 `resource_exhausted` 返回；`messages` / `media` / `tools exceeds maximum of N items`、`messages cannot be combined with prompt or media` 这类确定性输入错误改判为 `invalid_request`（`400`），不返回 `429`，避免上层把永远无法成功的请求当成限流反复重试。
 - **分段超时控制**：
   - `language_server` 启动端口探测：`90s`
   - 存活探测：`8s`（附着）/ `6s`（请求前检查）
@@ -324,6 +337,7 @@ Gemini /v1beta/...:generateContent   ─┘                  ▲                
 
 | 现象 / 边界 | 实际原因 | 当前处理与影响 |
 | --- | --- | --- |
+| 历史消息超过 256 条 | `language_server` 的 `sanitizeGetModelResponseMessages` 在入口按数组长度硬校验 `> 256`，本地直接返回 `resource_exhausted`；Antigravity 官方 App 通过 cascade compaction 避免该输入形态 | 插件在 `renderForLs()` 中折叠较早轮次，发往 LS 的 `messages[]` 始终 `<= 256`；实测 281 条 OpenAI 历史折叠为 255 条并收到正常回复。若上游仍返回同类本地校验错误，映射为 `400 invalid_request`，不产生 `429` 重试风暴 |
 | 长上下文偶发空回复（日志见 `stop=STOP_REASON_IMPROPER_FORMAT sawText=0`） | 实测在 140+ 消息、`MODEL_PLACEHOLDER_M532`（`gemini-4-neon`）上可连续出现，单次耗时约 `19–31s` | 插件记录详细日志并返回 `422`；**流式路径当前不会自动重试**（单次直透），避免在被过滤请求上重复等待 40–90s |
 | `stop=STOP_REASON_CONTENT_FILTER` | Antigravity 服务端内容策略直接丢弃整轮；实测同一请求在该账号多模型上表现一致 | 立即返回 `422`（`code: "content_filtered"`），不重试 |
 | 流已发出首字节后出错 | HTTP 响应头已锁定为 `200 text/event-stream` | OpenAI / Anthropic / Gemini 分别下发协议内 `error` 事件并结束流（OpenAI 追加 `[DONE]`），日志记录 `agy-app: stream failed` |
@@ -375,6 +389,7 @@ agy-app/
 └─ tools/
    ├─ filter.mjs       离线单测：工具分块、裸 JSON、漏开标签、超大参数与防误判
    ├─ tool-calls.mjs   离线集成测试：假 LS 回放漏标签长写入，校验三面输出
+   ├─ history-limit.mjs 离线测试：超 256 条历史折叠、边界与 400 错误映射
    ├─ effort.mjs       离线单测：思考等级解析、映射与兜底
    ├─ fences.mjs       在线测试：Markdown 代码块不被过滤器误吞
    ├─ translate.mjs    在线测试：三面转译、工具调用、历史回放与 usage

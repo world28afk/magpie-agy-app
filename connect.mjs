@@ -67,6 +67,13 @@ export function errorOf(payload, status) {
   if (/RESOURCE_EXHAUSTED|code 429|quota|rate limit/i.test(message)) err.status = 429
   else if (/code 503|no capacity|UNAVAILABLE/i.test(message)) err.status = 503
   else if (/not signed in|unauthenticated|has_auth_token|sign-in/i.test(message)) err.status = 401
+  // language_server reports deterministic local request-size validation under
+  // resource_exhausted too. Turning that into 429 makes callers retry a request
+  // that can never succeed, so keep it a non-retryable client error.
+  if (code === "resource_exhausted" && /(?:messages|media|tools) exceeds maximum of \d+ items|messages cannot be combined with prompt or media/i.test(message)) {
+    err.code = "invalid_request"
+    err.status = 400
+  }
   return err
 }
 
