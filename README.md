@@ -1,10 +1,8 @@
-# agy-app
+# @world28afk/agy-app
 
-把 **Antigravity App 自己的 language server** 接成 Magpie / OpenCode 的模型 provider。
+`@world28afk/agy-app` 是 Magpie 的模型提供方插件。它通过 **Antigravity App 的语言服务器** 获取模型、发送对话、转发工具调用并显示账号额度。Magpie 中的提供方 ID 保持为 `agy-app`，已有路由和模型选择可以继续使用。
 
-请求不是这个插件发给 Google 的，而是由 `resources/bin/language_server.exe`——也就是 App 自己
-运行的那个二进制——用 App 自己的 flag、自己的 OAuth 凭据、自己的 UA 发出的。插件只负责
-「把对话翻成它的 Connect RPC」和「把回答翻回 OpenAI / Anthropic 的流」。
+`resources/bin/language_server.exe` 使用 App 的登录状态向 Google 发送请求。插件在本机将 OpenAI、Anthropic 和 Gemini 格式与 Connect RPC 相互转换。
 
 ```
 客户端 ──► magpie 网关(127.0.0.1:3425) ──► 本插件本地网关(ephemeral)
@@ -40,18 +38,14 @@ Test-Path "$env:LOCALAPPDATA\Programs\antigravity\resources\bin\language_server.
 ### 2. 装插件
 
 ```powershell
-# 从本地目录装（开发中）
-magpie plugin add D:\magpie\plugins-src\agy-app
-
-# 或从 GitHub 装
+# 从 GitHub 安装
 magpie plugin add github:world28afk/magpie-agy-app
+
+# 或在本地源码目录中安装
+magpie plugin add .
 ```
 
-装好后 `magpie plugin list` 应显示：
-
-```
-agy-app (Antigravity App (local), 22 models)  not signed in
-```
+运行 `magpie plugin list`，确认列表中有 `agy-app (Antigravity App (local), …)`。模型数量随账号和服务端发布情况变化。
 
 ### 3. 登录
 
@@ -74,14 +68,14 @@ App 没登录时 authorize 会失败并提示先去 App 里用 Google 登录。
 
 ### 4. 用模型
 
-Magpie 的 Providers 页里选中 `agy-app/<model>`，或写进路由组；OpenCode 里模型串是：
+在 Magpie 的 Providers 页选择 `agy-app/<model>`，也可以将以下模型 ID 写入路由组。
 
 ```
-magpie/agy-app/gemini-4-hydrogen
-magpie/agy-app/claude-opus-5-5
+agy-app/gemini-4-hydrogen
+agy-app/claude-opus-5-5
 ```
 
-思考等级**不是单独的模型**，而是同一个模型的 variants（跟 App 的模型选择器一致）：
+同一模型的思考等级合并为 variants，与 App 的模型选择器一致。
 
 ```
 agy-app/gemini-4-hydrogen      variants: low / medium / high / xhigh
@@ -109,7 +103,7 @@ Agent 流的 `plannerResponse` 只给 `thinkingSignature`，没有 `thinking` / 
 `thinkingDuration`，看起来是官方的防蒸馏处理。所以本插件不追求“补出”思考。
 ### 6. 直接用本地网关
 
-插件同时是一个独立 HTTP 服务（OpenAI + Anthropic 双面），不属于 Magpie 的客户端也能用：
+插件启动后也可以直接访问其本地 HTTP 网关。
 
 ```powershell
 # 端口：AGY_APP_PORT，默认 0（随机），启动日志里有
@@ -171,7 +165,6 @@ node tools\smoke.mjs    # 起 LS → 列模型 → OpenAI 流 → Anthropic 流 
 node tools\translate.mjs # 16 项断言：三面转译、工具调用、协议文本不泄漏、历史回放
 node tools\fences.mjs   # 普通 Markdown 代码块不被工具过滤器吃掉
 node tools\filter.mjs   # 16 项断言：reasoning / tool_call / 正文的分流与逐字符流
-node tools\thinking-probe.mjs # 打表：各 thinkingLevel 与工具轮下的思考摘要情况
 node tools\effort.mjs   # 14 项断言：等级映射、默认 high、旧 id 后缀、无等级模型
 node tools\quota.mjs    # 带上 magpie 之前，先看窗口摊出来是什么样
 ```
@@ -447,7 +440,7 @@ agy-app/
 └─ tools/
    ├─ smoke.mjs     端到端自检
    ├─ effort.mjs    等级路由断言
-   ├─ thinking.mjs  思考过程断言（两面 × 流式/非流式）
+   ├─ filter.mjs    工具协议分块测试
    ├─ translate.mjs 三面转译与工具调用断言
    ├─ fences.mjs    Markdown 代码块不被过滤器吃掉
    └─ quota.mjs     额度窗口预览
@@ -466,7 +459,7 @@ agy-app/
 * 与 Google 账号相关的一切风险与 App 直连相同：账号看到的请求就是 App 的请求。
 * **被内容策略静默丢弃的回合**：某些内容会被 Antigravity 服务端丢掉 —— 实测同一请求在该账号的
   每个模型上都返回空（无正文、无工具调用，耗时 40–90 秒）。这不是插件故障，也不是模型选择问题；
-  插件对这种情况返回 502 并说明原因，不会假装成功。改写内容或换 provider 才能过。
+  在尚未开始输出时，插件通过 HTTP 422 返回错误。流式响应已经开始时，错误会随流返回。
 
 ## 许可
 

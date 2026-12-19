@@ -1,7 +1,8 @@
 {
-  "name": "@local/opencode-agy-app-auth",
+  "name": "@world28afk/agy-app",
   "version": "0.1.0",
-  "description": "Magpie/OpenCode model provider that answers through the Antigravity App's own language server (resources/bin/language_server.exe) started with the App's own flags, so upstream traffic is the App's traffic",
+  "description": "Magpie provider for the Antigravity App language server, with model discovery, tool calls and quota reporting",
+  "repository": "github:world28afk/magpie-agy-app",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -22,8 +23,7 @@
   "keywords": [
     "magpie",
     "magpie-plugin",
-    "opencode",
-    "opencode-plugin",
+    "magpie-provider",
     "antigravity",
     "agy",
     "language-server"
